@@ -1,0 +1,8 @@
+"""键名 -> Windows 键码。各系统都先换算成它，再换成自己的键码。"""
+NAMES = {"BackSpace": 0x08, "Tab": 0x09, "ISO_Left_Tab": 0x09, "Return": 0x0D, "KP_Enter": 0x0D, "Pause": 0x13,
+         "Caps_Lock": 0x14, "Escape": 0x1B, "space": 0x20, "Prior": 0x21, "Next": 0x22, "End": 0x23, "Home": 0x24,
+         "Left": 0x25, "Up": 0x26, "Right": 0x27, "Down": 0x28, "Print": 0x2C, "Insert": 0x2D, "Delete": 0x2E,
+         "Super_L": 0x5B, "Super_R": 0x5C, "Meta_L": 0x5B, "Meta_R": 0x5C, "Command": 0x5B, "Command_L": 0x5B, "Command_R": 0x5C, "Menu": 0x5D,
+         "Num_Lock": 0x90, "Scroll_Lock": 0x91, "Shift_L": 0xA0, "Shift_R": 0xA1, "Control_L": 0xA2,
+         "Control_R": 0xA3, "Alt_L": 0xA4, "Alt_R": 0xA5, "Option_L": 0xA4, "Option_R": 0xA5}
+NAMES.update({f"F{i}": 0x6F + i for i in range(1, 25)})

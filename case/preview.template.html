@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ShibaFlip 外壳预览</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#dbdee0;color:#25282b;font-family:"Microsoft YaHei UI",system-ui,sans-serif}
+  canvas{position:absolute;inset:0;width:100%;height:100%;cursor:grab;touch-action:none}
+  header{position:absolute;left:24px;top:20px;pointer-events:none}
+  h1{margin:0;font-size:22px}
+  p{margin:4px 0 0;font-size:14px;color:#51575c}
+  .bar{position:absolute;left:0;right:0;bottom:20px;display:flex;gap:10px;justify-content:center;align-items:center;flex-wrap:wrap;padding:0 16px}
+  button,label{background:#fff;border:0;border-radius:18px;height:36px;padding:0 16px;font:14px "Microsoft YaHei UI",system-ui,sans-serif;color:inherit;display:flex;align-items:center;gap:10px}
+  button{cursor:pointer}
+  button:hover{background:#f1f3f4}
+  input{accent-color:#3a3f44}
+</style>
+<canvas id="view"></canvas>
+<header><h1>ShibaFlip</h1><p>拖动旋转，滚轮缩放</p></header>
+<div class="bar">
+  <button data-view="0.45,0.62">正面</button>
+  <button data-view="3.6,0.35">接口面</button>
+  <button data-view="0,1.5">俯视</button>
+  <button data-view="0.5,-0.9">底面</button>
+  <label>分开模块 <input id="apart" type="range" min="0" max="1" step="0.01" value="0"></label>
+  <label>拆开 <input id="explode" type="range" min="0" max="1" step="0.01" value="0"></label>
+</div>
+<script>
+const meshes = __MESHES__;
+const colours = {base:[.80,.80,.80], top:[.93,.93,.92], cap:[.93,.93,.92], button:[.86,.86,.85]};
+const lift = {base:0, top:30, button:58, cap:28};
+const canvas = document.getElementById('view'), slider = document.getElementById('explode'), apart = document.getElementById('apart');
+const gl = canvas.getContext('webgl2', {antialias:true});
+let yaw = .45, pitch = .62, zoom = 1;
+
+const program = gl.createProgram();
+for (const [type, source] of [[gl.VERTEX_SHADER, `#version 300 es
+  in vec3 p; in vec3 n; uniform mat3 r; uniform vec2 s; uniform float up, side; out vec3 vn;
+  void main(){ vec3 q = r * (p / 100. + vec3(side, 16., up - 13.)); vn = r * n;
+    gl_Position = vec4(q.x * s.x, q.y * s.y, -q.z / 400., 1.); }`],
+  [gl.FRAGMENT_SHADER, `#version 300 es
+  precision highp float; in vec3 vn; uniform vec3 c; out vec4 o;
+  void main(){ vec3 n = normalize(vn);
+    float d = max(dot(n, normalize(vec3(-.45,.75,.6))), 0.), f = max(dot(n, normalize(vec3(.8,.1,.5))), 0.);
+    float h = pow(max(dot(n, normalize(vec3(-.25,.42,.87))), 0.), 40.);
+    o = vec4(pow(c * (.58 + .40 * d + .12 * f) + .10 * h, vec3(.95)), 1.); }`]]) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, source); gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+  gl.attachShader(program, shader);
+}
+gl.linkProgram(program); gl.useProgram(program); gl.enable(gl.DEPTH_TEST);
+const at = name => gl.getUniformLocation(program, name);
+const u = {r:at('r'), s:at('s'), up:at('up'), side:at('side'), c:at('c')};
+const bytes = text => Uint8Array.from(atob(text), ch => ch.charCodeAt(0));
+
+for (const mesh of meshes) {
+  mesh.vao = gl.createVertexArray(); gl.bindVertexArray(mesh.vao);
+  for (const [name, data, type] of [['p', mesh.p, gl.SHORT], ['n', mesh.n, gl.BYTE]]) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, bytes(data), gl.STATIC_DRAW);
+    const slot = gl.getAttribLocation(program, name);
+    gl.enableVertexAttribArray(slot); gl.vertexAttribPointer(slot, 3, type, false, 0, 0);
+  }
+  const index = bytes(mesh.i);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, index, gl.STATIC_DRAW);
+  mesh.count = index.length / 4;
+}
+
+function draw() {
+  const ratio = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
+    canvas.width = Math.round(w * ratio); canvas.height = Math.round(h * ratio);
+  }
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(.86, .87, .88, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const e = +slider.value, scale = Math.min(w / (245 + 80 * apart.value), h / (175 + 70 * e)) * zoom;
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  // 按列存放：x 向右，y 向后，z 向上
+  gl.uniformMatrix3fv(u.r, false, [cy, sy*sp, -sy*cp,  -sy, cy*sp, -cy*cp,  0, cp, sp]);
+  gl.uniform2f(u.s, 2 * scale / w, 2 * scale / h);
+  for (const mesh of meshes) {
+    gl.uniform1f(u.up, (lift[mesh.part] - 28) * e);
+    gl.uniform1f(u.side, mesh.x - 48.5 + (mesh.order - .5) * 26 * apart.value);
+    gl.uniform3fv(u.c, colours[mesh.part]);
+    gl.bindVertexArray(mesh.vao);
+    gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0);
+  }
+}
+canvas.onpointermove = ev => {
+  if (!ev.buttons) return;
+  yaw += ev.movementX * .008; pitch = Math.max(-1.57, Math.min(1.57, pitch + ev.movementY * .008)); draw();
+};
+canvas.onpointerdown = ev => canvas.setPointerCapture(ev.pointerId);
+canvas.onwheel = ev => { ev.preventDefault(); zoom = Math.max(.5, Math.min(4, zoom * Math.exp(-ev.deltaY * .001))); draw(); };
+slider.oninput = apart.oninput = draw;
+document.querySelectorAll('[data-view]').forEach(b => b.onclick = () => { [yaw, pitch] = b.dataset.view.split(',').map(Number); draw(); });
+new ResizeObserver(draw).observe(canvas);
+draw();
+</script>
+</html>
