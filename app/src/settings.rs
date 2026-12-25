@@ -1,0 +1,213 @@
+//! 设置。和旧版共用同一个文件 ~/.shibaflip.json。
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 远程画面的高度上限，0 是自动。
+pub const HEIGHTS: [u32; 5] = [0, 2160, 1440, 1080, 720];
+
+/// 第几台电脑的代号：A B … Z AA AB …
+pub fn side_id(index: usize) -> String {
+    let (mut text, mut rest) = (String::new(), index + 1);
+    while rest > 0 {
+        text.insert(0, (b'A' + ((rest - 1) % 26) as u8) as char);
+        rest = (rest - 1) / 26;
+    }
+    text
+}
+
+pub fn is_side(text: &str) -> bool {
+    (1..=4).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// 悬浮条的位置 [横向比例, 纵向比例, 改动时间]，不合格时返回 None。
+pub fn clean_place(value: &Value) -> Option<[f64; 3]> {
+    let list = value.as_array().filter(|l| l.len() == 3)?;
+    let place = [list[0].as_f64()?, list[1].as_f64()?, list[2].as_f64()?];
+    let unit = 0.0..=1.0;
+    (unit.contains(&place[0]) && unit.contains(&place[1]) && (0.0..1e11).contains(&place[2])).then_some(place)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub this_pc: String,
+    pub count: usize,
+    pub names: BTreeMap<String, String>,
+    pub lan_code: String,
+    /// 显示器 -> (电脑代号 -> 接口编号)
+    pub inputs: BTreeMap<String, BTreeMap<String, u8>>,
+    pub bar_shown: bool,
+    /// 悬浮条上次在本机桌面的位置，只用来判断在哪台显示器上。
+    pub bar_at: Option<(i32, i32)>,
+    pub place: Option<[f64; 3]>,
+    pub remote: bool,
+    pub height: u32,
+    pub full: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            this_pc: "A".into(),
+            count: 3,
+            names: BTreeMap::new(),
+            lan_code: String::new(),
+            inputs: BTreeMap::new(),
+            bar_shown: true,
+            bar_at: None,
+            place: None,
+            remote: false,
+            height: 0,
+            full: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn default_path() -> PathBuf {
+        std::env::home_dir().unwrap_or_default().join(".shibaflip.json")
+    }
+
+    /// 文件损坏时留一份备份，用默认值启动。
+    pub fn load(path: &Path) -> Self {
+        let Ok(text) = std::fs::read(path) else { return Self::default() };
+        match serde_json::from_slice::<Value>(&text) {
+            Ok(value) if value.is_object() => Self::parse(&value),
+            _ => {
+                let _ = std::fs::rename(path, path.with_extension("broken.json"));
+                Self::default()
+            }
+        }
+    }
+
+    fn parse(value: &Value) -> Self {
+        let mut found = Self::default();
+        let object = |v: &Value| v.as_object().cloned().unwrap_or_default();
+        found.count = value["count"].as_u64().map_or(3, |v| v.clamp(2, 1000) as usize);
+        found.lan_code = value["lan_code"].as_str().unwrap_or_default().to_string();
+        for (side, name) in object(&value["names"]) {
+            if let (true, Some(name)) = (is_side(&side), name.as_str()) {
+                found.names.insert(side, name.to_string());
+            }
+        }
+        for (monitor, sides) in object(&value["inputs"]) {
+            let sides = object(&sides).into_iter().filter(|(side, _)| is_side(side));
+            let sides = sides.filter_map(|(side, v)| Some((side, u8::try_from(v.as_u64()?).ok()?))).collect();
+            found.inputs.insert(monitor, sides);
+        }
+        let bar = &value["toolbar"];
+        found.bar_shown = bar["show"].as_bool().unwrap_or(true);
+        found.bar_at = bar["x"].as_i64().zip(bar["y"].as_i64()).map(|(x, y)| (x as i32, y as i32));
+        found.place = clean_place(&value["place"]);
+        found.remote = value["remote"].as_bool() == Some(true);
+        found.full = value["view"]["full"].as_bool() != Some(false);
+        let height = value["view"]["height"].as_u64().unwrap_or(0) as u32;
+        found.height = if HEIGHTS.contains(&height) { height } else { 0 };
+        if let Some(side) = value["this_pc"].as_str().filter(|s| found.sides().iter().any(|v| v == s)) {
+            found.this_pc = side.to_string();
+        }
+        found
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let value = json!({
+            "this_pc": self.this_pc, "count": self.count, "names": self.names, "lan_code": self.lan_code,
+            "inputs": self.inputs, "place": self.place, "remote": self.remote,
+            "toolbar": {"show": self.bar_shown, "x": self.bar_at.map(|p| p.0), "y": self.bar_at.map(|p| p.1)},
+            "view": {"height": self.height, "full": self.full},
+        });
+        let temporary = path.with_extension("tmp");
+        std::fs::write(&temporary, serde_json::to_vec_pretty(&value)?)?;
+        std::fs::rename(temporary, path)
+    }
+
+    pub fn sides(&self) -> Vec<String> {
+        (0..self.count).map(side_id).collect()
+    }
+
+    pub fn name(&self, side: &str) -> String {
+        self.names.get(side).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("电脑 {side}"))
+    }
+
+    pub fn targets(&self, side: &str) -> BTreeMap<String, u8> {
+        self.inputs.iter().filter_map(|(monitor, sides)| Some((monitor.clone(), *sides.get(side)?))).collect()
+    }
+
+    /// 本机拖动了悬浮条。时间只增不减，各台电脑时钟有误差时也以最后一次拖动为准。
+    pub fn move_place(&mut self, x: f64, y: f64, time: f64) {
+        self.place = Some([x, y, self.place.map_or(time, |p| time.max(p[2] + 0.001))]);
+    }
+
+    /// 别的电脑送来的位置，比自己的新才采用。
+    pub fn accept_place(&mut self, place: [f64; 3]) -> bool {
+        let newer = self.place.is_none_or(|p| place[2] > p[2]);
+        if newer {
+            self.place = Some(place);
+        }
+        newer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("shibaflip-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        folder.join("s.json")
+    }
+
+    #[test]
+    fn side_names() {
+        assert_eq!([0, 25, 26, 701, 702].map(side_id), ["A", "Z", "AA", "ZZ", "AAA"]);
+        assert!(is_side("AB") && !is_side("") && !is_side("a") && !is_side("A1"));
+    }
+
+    #[test]
+    fn round_trip() {
+        let path = file("trip");
+        let mut settings = Settings { count: 60, this_pc: "BH".into(), remote: true, height: 1080, ..Default::default() };
+        settings.names.insert("B".into(), "书房".into());
+        settings.inputs.entry("m1".into()).or_default().insert("BH".into(), 18);
+        settings.bar_at = Some((-7, 3));
+        settings.move_place(0.5, 0.25, 10.0);
+        settings.save(&path).unwrap();
+        let again = Settings::load(&path);
+        assert_eq!(again, settings);
+        assert_eq!((again.name("B"), again.name("C")), ("书房".into(), "电脑 C".into()));
+        assert_eq!(again.targets("BH"), BTreeMap::from([("m1".into(), 18)]));
+    }
+
+    #[test]
+    fn old_and_broken_files() {
+        let path = file("broken");
+        std::fs::write(&path, r#"{"this_pc":"Z","count":"x","inputs":{"m":{"A":17,"b":1,"C":999}},"view":{"height":5}}"#)
+            .unwrap();
+        let found = Settings::load(&path);
+        assert_eq!((found.this_pc.as_str(), found.count, found.height, found.full), ("A", 3, 0, true));
+        assert_eq!(found.inputs["m"], BTreeMap::from([("A".into(), 17)]));
+        std::fs::write(&path, "{oops").unwrap();
+        assert_eq!(Settings::load(&path), Settings::default());
+        assert!(path.with_extension("broken.json").exists());
+    }
+
+    #[test]
+    fn last_drag_wins_even_with_wrong_clock() {
+        let (mut a, mut b) = (Settings::default(), Settings::default());
+        a.move_place(0.1, 0.2, 2000.0);
+        assert!(b.accept_place(a.place.unwrap()));
+        b.move_place(0.9, 0.8, 1950.0); // b 的时钟慢 50 秒
+        assert!(a.accept_place(b.place.unwrap()));
+        assert!(!b.accept_place(a.place.unwrap()));
+        assert_eq!(a.place.unwrap()[..2], [0.9, 0.8]);
+        for bad in ["null", "[1,2]", "[2,0,1]", "[\"a\",0,1]", "[0,0,1e12]", "{}"] {
+            assert_eq!(clean_place(&serde_json::from_str(bad).unwrap()), None, "{bad}");
+        }
+    }
+}

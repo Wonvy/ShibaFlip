@@ -20,12 +20,26 @@
 
 ## 开始使用
 
+软件正在用 Rust 重写。**新版目前只支持 Windows**，Mac 和 Linux 先用旧版。两个版本之间不能互相远程，几台电脑要用同一个版本。
+
+### 新版（Windows）
+
+到 [Releases](https://github.com/Wonvy/ShibaFlip/releases) 下载 `shibaflip.exe`，双击就能用，不需要安装别的。
+
+程序没有数字签名，Windows 可能提示"未知发布者"。防火墙询问时，只允许"专用网络"。
+
+想自己编译：安装 [Rust](https://www.rust-lang.org/tools/install)，在 `app` 文件夹里运行 `cargo build --release`，结果在 `app/target/release/shibaflip.exe`。
+
+### 旧版（Python）
+
 需要 Python 3.13 或更新版本。Mac 和 Linux 把 `python` 换成 `python3`。
 
 ```
 python -m pip install pillow
 python software/shibaflip.pyw
 ```
+
+### 设置
 
 在设置里给每台电脑选不同的代号，在一台上生成配对码，抄到其他电脑。想被远程的电脑，再勾选"允许配对的电脑看到并操作本机"。
 
@@ -37,11 +51,12 @@ python software/shibaflip.pyw
 
 | 文件夹 | 内容 |
 |---|---|
-| `software` | 电脑软件 |
+| `app` | 新版电脑软件（Rust） |
+| `software` | 旧版电脑软件（Python） |
 | `firmware` | 盒子和遥控器的固件 |
 | `hardware` | 原理图、电路板和物料清单 |
 | `case` | 可以 3D 打印的外壳 |
-| `tests` | 测试：`python -m unittest discover tests` |
+| `tests` | 旧版和固件的测试：`python -m unittest discover tests`；新版在 `app` 里运行 `cargo test --release` |
 
 ## 许可证
 

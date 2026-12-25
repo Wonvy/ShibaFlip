@@ -15,3 +15,6 @@ fp-info-cache
 .claude/
 .DS_Store
 Thumbs.db
+
+# Rust 编译结果
+target/

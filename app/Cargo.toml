@@ -1,0 +1,30 @@
+[package]
+name = "shibaflip"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+description = "在局域网里快速切换和操作多台电脑"
+repository = "https://github.com/Wonvy/ShibaFlip"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts"] }
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+zune-jpeg = "0.5"
+snow = "0.10"
+serde_json = "1"
+sha2 = "0.10"
+hmac = "0.12"
+getrandom = "0.3"
+if-addrs = "0.16"
+serialport = { version = "4", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.101", features = [
+    "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Devices_Display",
+    "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Ime", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+strip = true
