@@ -1,5 +1,7 @@
 **新功能**
 
+- **原生支持 `rdp://` 远程桌面一键直连（无需配对码、免系统弹窗）**：
+  - 在设置页任意电脑的「远程地址」中填入 `rdp://localhost:3393` 或 `rdp://用户名@主机:端口`（例如 `rdp://wavae@localhost:3393`），无需在目标机器安装 ShibaFlip，主窗口自动显示紫色 **`RDP`** 卡片；点击卡片或悬浮条即可自动复用 Windows 凭据管理器中已保存的密码，跳过“远程桌面连接”弹窗直接进入桌面，并遵循该电脑的窗口/全屏设置。
 - **全新原生 Linux 支持（x86_64，X11/Xorg）**：
   - 支持直接把 NAS / Proxmox VE 里的 Debian、Ubuntu 等 Linux 虚拟机加入 ShibaFlip（`XShm` 共享内存高速截屏 + `XTest` 键鼠注入 + `XRandR` 多屏识别，零依赖单文件 [`shibaflip-linux-x86_64`](https://github.com/Wonvy/ShibaFlip/releases/latest/download/shibaflip-linux-x86_64)）。
   - 新增 **无界面后台被控模式（`--host`）**：一行命令即可在 Linux 虚拟机后台常驻并自动加入局域网或 Cloudflare 中继，无需打开 Linux 端界面：`DISPLAY=:0 ./shibaflip-linux-x86_64 --host --code "你的配对码" --side C --name Debian`（直接运行 `./shibaflip-linux-x86_64` 也可打开完整桌面客户端）。
@@ -15,6 +17,8 @@
 
 **New**
 
+- **One-Click `rdp://` Remote Desktop Cards (No Pairing Code Needed)**:
+  - Enter `rdp://localhost:3393` or `rdp://user@host:port` in any computer's **Remote address** field—no ShibaFlip installation required on the target machine. Displays a purple **RDP** card in the Main Window and launches directly (reusing Windows Credential Manager saved credentials with no setup popup), honoring per-PC Windowed/Fullscreen mode.
 - **Native Linux Support (x86_64, X11/Xorg)**:
   - Add Linux desktops and Proxmox/NAS VMs (Debian, Ubuntu, etc.) straight into your ShibaFlip switcher using `XShm` shared-memory capture, `XTest` input injection, and `XRandR` display detection—distributed as a standalone binary (`shibaflip-linux-x86_64`).
   - **Headless Background Host Mode (`--host`)**: Pair and run silently in the background on a Linux VM with one command—`DISPLAY=:0 ./shibaflip-linux-x86_64 --host --code "<PAIR_CODE>" --side C --name Debian`—or run without flags for the full Linux GUI client.

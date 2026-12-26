@@ -15,6 +15,7 @@ pub mod log;
 pub mod monitors;
 pub mod pair;
 pub mod picture;
+pub mod rdp;
 pub mod relay;
 pub mod settings;
 pub mod switcher;

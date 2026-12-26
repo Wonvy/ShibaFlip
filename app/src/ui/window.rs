@@ -10,6 +10,7 @@ const FOOTER: f32 = 40.0;
 const ONLINE: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
 const REMOTE_ONLINE: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
 const REMOTE_PILL: Color32 = Color32::from_rgb(0x25, 0x63, 0xEB);
+const RDP_PILL: Color32 = Color32::from_rgb(0x7C, 0x3A, 0xED);
 
 fn id() -> ViewportId {
     ViewportId::from_hash_of("main")
@@ -228,8 +229,10 @@ impl App {
             let preview_rect = Rect::from_min_max(place.min + vec2(6.0, 6.0), pos2(place.max.x - 6.0, place.max.y - FOOTER));
             ui.painter().rect_filled(preview_rect, 9.0, Color32::from_gray(0x11));
             let lan_online = active || self.places.contains_key(&side);
-            let remote_kind = self.remote_only_kind(&side);
-            let is_viewing = self.view.as_ref().is_some_and(|v| v.side == side);
+            let rdp_target = (!lan_online).then(|| self.rdp_target(&side)).flatten();
+            let remote_kind = if rdp_target.is_some() { None } else { self.remote_only_kind(&side) };
+            let rdp_open = rdp_target.is_some() && self.rdp.is_open(&side);
+            let is_viewing = self.view.as_ref().is_some_and(|v| v.side == side) || rdp_open;
             if active {
                 if let Some(tex) = &self.previews.local_tex {
                     draw_thumbnail(ui, tex, preview_rect);
@@ -261,6 +264,25 @@ impl App {
                         ui.painter().text(preview_rect.center(), Align2::CENTER_CENTER, t("连接不上"), FontId::proportional(12.0), Color32::from_gray(0x90));
                     }
                 }
+            } else if let Some(rdp) = &rdp_target {
+                let tag = ui.painter().layout_no_wrap("RDP".into(), FontId::proportional(10.0), Color32::WHITE);
+                let pill = Rect::from_min_size(preview_rect.min + vec2(6.0, 6.0), tag.size() + vec2(10.0, 4.0));
+                ui.painter().rect_filled(pill, 5.0, RDP_PILL.gamma_multiply(0.92));
+                ui.painter().galley(pill.min + vec2(5.0, 2.0), tag, Color32::WHITE);
+                ui.painter().text(
+                    preview_rect.center() - vec2(0.0, 5.0),
+                    Align2::CENTER_CENTER,
+                    t("RDP 远程 · 点击连接"),
+                    FontId::proportional(12.0),
+                    Color32::from_rgb(0xDD, 0xD6, 0xFE),
+                );
+                ui.painter().text(
+                    preview_rect.center() + vec2(0.0, 14.0),
+                    Align2::CENTER_CENTER,
+                    &rdp.address,
+                    FontId::proportional(10.5),
+                    Color32::from_gray(0x9A),
+                );
             } else if let Some(via_relay) = remote_kind {
                 let tag = ui.painter().layout_no_wrap(t("公网远程").into(), FontId::proportional(10.0), Color32::WHITE);
                 let pill = Rect::from_min_size(preview_rect.min + vec2(6.0, 6.0), tag.size() + vec2(10.0, 4.0));
@@ -296,6 +318,8 @@ impl App {
                 .galley(name_pos, name, ink());
             let dot_color = if lan_online {
                 ONLINE
+            } else if rdp_target.is_some() {
+                RDP_PILL
             } else if remote_kind.is_some() {
                 REMOTE_ONLINE
             } else {

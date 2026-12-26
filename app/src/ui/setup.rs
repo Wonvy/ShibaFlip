@@ -350,7 +350,7 @@ impl App {
                     });
                 } else {
                     let ep = draft.values.endpoints.entry(side.clone()).or_default();
-                    let ep_hint = t("可选：https://... 或 IP:端口");
+                    let ep_hint = t("https://...、rdp://地址 或 IP:端口");
                     put(ui, cell(196.0, n + 1, 208.0), &mut |ui| {
                         drop(ui.add_sized([200.0, 24.0], egui::TextEdit::singleline(ep).hint_text(ep_hint)));
                     });

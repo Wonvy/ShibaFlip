@@ -17,7 +17,7 @@ use shibaflip::monitors::{Monitor, Monitors, SystemMonitors};
 use shibaflip::settings::{Settings, Theme};
 use shibaflip::switcher::{Hands, flip};
 use shibaflip::viewer::{Stream, Target};
-use shibaflip::{Event, Notify, Shortcut, code, control, desktop, host, link, log, relay, tunnel};
+use shibaflip::{Event, Notify, Shortcut, code, control, desktop, host, link, log, rdp, relay, tunnel};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -105,6 +105,7 @@ struct App {
     draft: Option<setup::Draft>,
     bar: bar::Bar,
     view: Option<remote::View>,
+    rdp: rdp::Sessions,
     previews: window::Previews,
     cards: sort::Sort,
     columns: sort::Sort,
@@ -187,6 +188,7 @@ impl App {
             draft: None,
             bar: Default::default(),
             view: None,
+            rdp: Default::default(),
             previews: Default::default(),
             cards: Default::default(),
             columns: Default::default(),
@@ -369,6 +371,11 @@ impl App {
         }
     }
 
+    /// 如果这台电脑的远程地址填了 `rdp://...`，返回解析后的 RDP 目标。
+    fn rdp_target(&self, side: &str) -> Option<rdp::RdpTarget> {
+        self.settings.endpoints.get(side).and_then(|raw| rdp::parse(raw))
+    }
+
     /// 目标电脑是否可通过公网远程（中继在线或已配置远程地址），且当前不在局域网里。
     fn remote_only_kind(&self, side: &str) -> Option<bool> {
         if side == self.settings.this_pc || self.places.contains_key(side) || !code::is_strong(&self.settings.lan_code) {
@@ -406,11 +413,12 @@ impl App {
         }
     }
 
-    /// 断开与某台电脑的当前远程画面与实时预览（不删除卡片）。
+    /// 断开与某台电脑的当前远程画面、RDP 会话与实时预览（不删除卡片）。
     fn disconnect_side(&mut self, side: &str) {
         if self.view.as_ref().is_some_and(|v| v.side == side) {
             self.close_view();
         }
+        self.rdp.close(side);
         self.previews.drop_remote(side);
         let name = self.settings.name(side);
         self.say(tf("已断开与 {} 的连接", &[&name]));
@@ -422,6 +430,7 @@ impl App {
         if self.view.as_ref().is_some_and(|v| v.side == side) {
             self.close_view();
         }
+        self.rdp.close(side);
         self.previews.drop_remote(side);
         self.places.remove(side);
         self.relay_peers.remove(side);
@@ -448,10 +457,28 @@ impl App {
         self.say(t("已断开配对"));
     }
 
-    /// 全屏或窗口显示那台电脑，并用本机键鼠操作它。
+    /// 全屏或窗口显示那台电脑，并用本机键鼠操作它（支持 ShibaFlip 局域网/公网协议与 rdp:// 一键直连）。
     fn look(&mut self, side: &str, ctx: &Context) {
         if side == self.settings.this_pc {
             return self.close_view();
+        }
+        // rdp:// 地址无需配对码，直接拉起系统 RDP 引擎（复用已保存凭据、跳过配置弹窗）
+        if let Some(target) = self.rdp_target(side)
+            && !self.places.contains_key(side)
+        {
+            let full = self.settings.prefers_full(side, true);
+            let area = self.bar_area(ctx);
+            let win_w = ((area.width as f32 * 0.72).min(1280.0) as u32).max(800);
+            let win_h = ((area.height as f32 * 0.72).min(760.0) as u32).max(600);
+            match self.rdp.open(side, &target, full, (win_w, win_h)) {
+                Ok(()) => self.say(tf("已打开 RDP：{}", &[&target.address])),
+                Err(err) => {
+                    let text = format!("{}: {err}", self.settings.name(side));
+                    self.bar.hint(&text);
+                    self.say(text);
+                }
+            }
+            return;
         }
         if !code::is_strong(&self.settings.lan_code) {
             return self.open_guide(ctx);
@@ -678,6 +705,9 @@ impl App {
     }
 
     fn peek(&self, side: &str, size: (u32, u32)) -> Result<Stream, &'static str> {
+        if self.rdp_target(side).is_some() && !self.places.contains_key(side) {
+            return Err(t("RDP 远程，点击直接连接"));
+        }
         match self.reach(side)? {
             Target::Direct(address) => {
                 Ok(Stream::start(address, &self.settings.lan_code, "peek", size, 8.0, self.notify.clone()))
