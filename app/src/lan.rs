@@ -1,4 +1,5 @@
 //! 局域网发现和联动。UDP 广播，不需要服务器；每条消息都用配对码签名。
+use crate::pair::clean_name;
 use crate::settings::{clean_place, is_side, now};
 use crate::{Event, Notify, code};
 use hmac::{Hmac, Mac};
@@ -45,6 +46,18 @@ impl Sealer {
         json!({"body": body, "sign": sign}).to_string().into_bytes()
     }
 
+    /// 是自己人的消息，但时间差得太多。
+    fn is_late(&self, packet: &[u8], now: f64) -> bool {
+        let read = || {
+            let outer: Value = serde_json::from_slice(packet).ok()?;
+            let message: Value = serde_json::from_str(outer["body"].as_str()?).ok()?;
+            let time = message["time"].as_f64().filter(|time| (now - time).abs() > MAX_AGE)?;
+            // 按它自己的时间重新核对签名
+            Sealer { key: self.key, me: self.me.clone(), seen: Mutex::default() }.unpack(packet, time)
+        };
+        read().is_some()
+    }
+
     /// 只返回可信、没过期、第一次见到的消息：(来自谁, 命令, 内容)。
     pub fn unpack(&self, packet: &[u8], now: f64) -> Option<(String, String, Value)> {
         let outer: Value = serde_json::from_slice(packet).ok()?;
@@ -66,6 +79,27 @@ impl Sealer {
     }
 }
 
+/// 广播一条消息。
+pub fn shout(socket: &UdpSocket, packet: &[u8], to: SocketAddr) {
+    let _ = socket.send_to(packet, to); // 断网时不影响本机切换
+    // 装了虚拟机或 VPN 时，系统可能只往虚拟网卡广播，所以每块网卡都发一次；重复的会被忽略
+    for card in if_addrs::get_if_addrs().unwrap_or_default() {
+        if let (IpAddr::V4(address), false) = (card.ip(), card.is_loopback())
+            && let Ok(socket) = UdpSocket::bind((address, 0))
+        {
+            let _ = socket.set_broadcast(true);
+            let _ = socket.send_to(packet, to);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Peer {
+    /// 端口 0 表示它不允许远程。
+    pub address: SocketAddr,
+    pub name: String,
+}
+
 /// 每次问候都带上的内容，刚开机或刚唤醒的电脑也能跟上。
 #[derive(Debug, Clone, Default)]
 pub struct Info {
@@ -73,6 +107,9 @@ pub struct Info {
     /// 0 = 不允许远程。
     pub port: u16,
     pub place: Option<[f64; 3]>,
+    pub name: String,
+    /// 以前见过的电脑。有些路由器不转发广播，所以也直接发给它们。
+    pub known: Vec<IpAddr>,
 }
 
 pub struct Lan {
@@ -112,15 +149,9 @@ impl Lan {
     }
 
     fn send(&self, packet: &[u8]) {
-        let _ = self.socket.send_to(packet, self.to); // 断网时不影响本机切换
-        // 装了虚拟机或 VPN 时，系统可能只往虚拟网卡广播，所以每块网卡都发一次；重复的会被忽略
-        for card in if_addrs::get_if_addrs().unwrap_or_default() {
-            if let (IpAddr::V4(address), false) = (card.ip(), card.is_loopback()) {
-                if let Ok(socket) = UdpSocket::bind((address, 0)) {
-                    let _ = socket.set_broadcast(true);
-                    let _ = socket.send_to(packet, self.to);
-                }
-            }
+        shout(&self.socket, packet, self.to);
+        for ip in self.info.lock().unwrap().known.clone() {
+            let _ = self.socket.send_to(packet, (ip, self.to.port()));
         }
     }
 
@@ -131,7 +162,7 @@ impl Lan {
 
     fn hello(&self) {
         let info = self.info.lock().unwrap().clone();
-        let target = json!({"side": info.side, "port": info.port, "place": info.place});
+        let target = json!({"side": info.side, "port": info.port, "place": info.place, "name": info.name});
         self.send(&self.sealer.pack("HELLO", target, now()));
     }
 
@@ -149,15 +180,22 @@ impl Lan {
 
     fn run(&self, notify: Notify) {
         let mut peers: HashMap<String, Instant> = HashMap::new();
-        let mut found: BTreeMap<String, (String, SocketAddr)> = BTreeMap::new();
-        let (mut next, mut buffer) = (Instant::now(), [0; 2048]);
+        let mut found: BTreeMap<String, (String, Peer)> = BTreeMap::new();
+        let (mut next, mut buffer, mut warned) = (Instant::now(), [0; 2048], false);
         while !self.stopping.load(Ordering::Relaxed) {
             if Instant::now() >= next {
                 next = Instant::now() + HELLO_EVERY;
                 self.hello();
             }
             let received = match self.socket.recv_from(&mut buffer) {
-                Ok((length, sender)) => self.sealer.unpack(&buffer[..length], now()).map(|m| (m, sender)),
+                Ok((length, sender)) => {
+                    let message = self.sealer.unpack(&buffer[..length], now());
+                    if message.is_none() && !warned && self.sealer.is_late(&buffer[..length], now()) {
+                        warned = true;
+                        notify(Event::WrongClock);
+                    }
+                    message.map(|m| (m, sender))
+                }
                 Err(error) if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => None,
                 Err(_) => {
                     thread::sleep(Duration::from_millis(100));
@@ -167,14 +205,20 @@ impl Lan {
             let (before, sides) = (peers.len(), found.clone());
             let mut flip = None;
             if let Some(((from, command, target), sender)) = received {
-                peers.insert(from.clone(), Instant::now());
+                if peers.insert(from.clone(), Instant::now()).is_none() {
+                    next = Instant::now(); // 刚出现的电脑，马上回一声
+                }
                 if command == "HELLO" {
                     if let Some(place) = clean_place(&target["place"]) {
                         notify(Event::Place(place));
                     }
                     let port = target["port"].as_u64().and_then(|p| u16::try_from(p).ok());
                     if let (Some(side), Some(port)) = (target["side"].as_str().filter(|s| is_side(s)), port) {
-                        found.insert(from, (side.to_string(), SocketAddr::new(sender.ip(), port)));
+                        if *side == *self.info.lock().unwrap().side && from < self.sealer.me {
+                            notify(Event::Clash); // 两台里只有一台换
+                        }
+                        let name = clean_name(target["name"].as_str().unwrap_or_default());
+                        found.insert(from, (side.to_string(), Peer { address: SocketAddr::new(sender.ip(), port), name }));
                     }
                 } else if command == "FLIP" {
                     flip = target.as_str().filter(|s| is_side(s)).map(str::to_string);
@@ -210,6 +254,7 @@ mod tests {
         let changed = String::from_utf8(packet.clone()).unwrap().replace("FLIP", "FLOP");
         assert!(b.unpack(changed.as_bytes(), 1000.0).is_none());
         assert!(b.unpack(&packet, 1200.0).is_none()); // 过期
+        assert!(b.is_late(&packet, 1200.0) && !b.is_late(&packet, 1100.0) && !stranger.is_late(&packet, 1200.0));
         assert_eq!(b.unpack(&packet, 1100.0).unwrap().2, "B");
         assert!(b.unpack(&packet, 1100.0).is_none()); // 重放
         for junk in ["", "{}", "[]", "null", "{\"body\":1}", "{\"body\":\"x\",\"sign\":\"é\"}"] {
@@ -226,13 +271,13 @@ mod tests {
         let info = Info { side: "A".into(), ..Default::default() };
         let receiver = Lan::start_at("secret1", info, notify, 0, nowhere).unwrap();
         let to = SocketAddr::from(([127, 0, 0, 1], receiver.socket.local_addr().unwrap().port()));
-        let info = Info { side: "B".into(), port: 5, place: Some([0.5, 0.1, 9.0]) };
+        let info = Info { side: "B".into(), port: 5, place: Some([0.5, 0.1, 9.0]), name: "书房".into(), ..Default::default() };
         let other = Lan::start_at("secret1", info, Arc::new(|_| ()), 0, to).unwrap();
         let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(next(), Event::Place([0.5, 0.1, 9.0]));
         assert_eq!(next(), Event::Peers(1));
         let Event::Sides(sides) = next() else { panic!() };
-        assert_eq!((sides.len(), sides["B"].port()), (1, 5));
+        assert_eq!((sides.len(), sides["B"].address.port(), sides["B"].name.as_str()), (1, 5, "书房"));
         other.flip("C");
         assert_eq!(next(), Event::LanFlip("C".into()));
         assert!(events.recv_timeout(Duration::from_millis(300)).is_err()); // 三次重发只算一次

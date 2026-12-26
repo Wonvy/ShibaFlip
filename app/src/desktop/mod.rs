@@ -4,6 +4,8 @@ use crate::picture::Image;
 
 #[cfg(test)]
 pub mod fake;
+#[cfg(target_os = "macos")]
+pub mod mac;
 #[cfg(windows)]
 pub mod windows;
 
@@ -34,15 +36,33 @@ pub trait Injector: Send {
 pub fn current() -> Option<std::sync::Arc<dyn Desktop>> {
     #[cfg(windows)]
     return Some(std::sync::Arc::new(windows::WindowsDesktop));
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return Some(std::sync::Arc::new(mac::MacDesktop));
+    #[cfg(not(any(windows, target_os = "macos")))]
     None
+}
+
+/// 还缺什么系统权限，别人才能操作这台电脑。只有 Mac 需要。
+pub fn missing_permission() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    return mac::missing_permission();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// 请系统询问用户，并打开设置里对应的页面。
+pub fn ask_permission() {
+    #[cfg(target_os = "macos")]
+    mac::ask_permission();
 }
 
 /// 各台显示器的范围，主屏幕在最前。不知道时为空。
 pub fn screens() -> Vec<Area> {
     #[cfg(windows)]
     return windows::screens();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return mac::screens();
+    #[cfg(not(any(windows, target_os = "macos")))]
     vec![]
 }
 
@@ -50,6 +70,8 @@ pub fn screens() -> Vec<Area> {
 pub fn cursor() -> Option<(i32, i32)> {
     #[cfg(windows)]
     return Some(windows::cursor());
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return mac::cursor();
+    #[cfg(not(any(windows, target_os = "macos")))]
     None
 }

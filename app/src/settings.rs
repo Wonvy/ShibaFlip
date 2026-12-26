@@ -1,6 +1,9 @@
 //! 设置。和旧版共用同一个文件 ~/.shibaflip.json。
+use crate::lang::tf;
+use crate::pair::clean_name;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -48,6 +51,33 @@ pub struct Settings {
     pub remote: bool,
     pub height: u32,
     pub full: bool,
+    /// 本机上电脑和显示器排列的顺序。没有列出的排在后面。
+    pub order: Vec<String>,
+    pub monitor_order: Vec<String>,
+    pub theme: Theme,
+    /// 空的跟随系统，zh、en，或导入的语言的名字。
+    pub language: String,
+    pub auto_update: bool,
+    /// 用户选择跳过的版本。
+    pub skip: String,
+    /// 见过的电脑的地址。
+    pub known: Vec<IpAddr>,
+    /// 看过新手引导了。
+    pub guided: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Theme {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+/// 按 order 排好；没有列出的保持原来的先后，接在后面。
+pub fn arrange<T>(mut items: Vec<T>, order: &[String], key: impl Fn(&T) -> &str) -> Vec<T> {
+    items.sort_by_key(|item| order.iter().position(|o| o == key(item)).unwrap_or(usize::MAX));
+    items
 }
 
 impl Default for Settings {
@@ -64,6 +94,14 @@ impl Default for Settings {
             remote: false,
             height: 0,
             full: true,
+            order: vec![],
+            monitor_order: vec![],
+            theme: Theme::Auto,
+            language: String::new(),
+            auto_update: true,
+            skip: String::new(),
+            known: vec![],
+            guided: false,
         }
     }
 }
@@ -106,6 +144,19 @@ impl Settings {
         found.place = clean_place(&value["place"]);
         found.remote = value["remote"].as_bool() == Some(true);
         found.full = value["view"]["full"].as_bool() != Some(false);
+        let words = |v: &Value| v.as_array().into_iter().flatten().filter_map(|s| Some(s.as_str()?.to_string())).collect();
+        (found.order, found.monitor_order) = (words(&value["order"]), words(&value["monitor_order"]));
+        found.theme = match value["theme"].as_str() {
+            Some("light") => Theme::Light,
+            Some("dark") => Theme::Dark,
+            _ => Theme::Auto,
+        };
+        found.language = value["language"].as_str().unwrap_or_default().to_string();
+        found.auto_update = value["update"]["auto"].as_bool() != Some(false);
+        found.skip = value["update"]["skip"].as_str().unwrap_or_default().to_string();
+        let known: Vec<String> = words(&value["known"]);
+        found.known = known.iter().filter_map(|ip| ip.parse().ok()).take(16).collect();
+        found.guided = value["guided"].as_bool() == Some(true);
         let height = value["view"]["height"].as_u64().unwrap_or(0) as u32;
         found.height = if HEIGHTS.contains(&height) { height } else { 0 };
         if let Some(side) = value["this_pc"].as_str().filter(|s| found.sides().iter().any(|v| v == s)) {
@@ -120,6 +171,9 @@ impl Settings {
             "inputs": self.inputs, "place": self.place, "remote": self.remote,
             "toolbar": {"show": self.bar_shown, "x": self.bar_at.map(|p| p.0), "y": self.bar_at.map(|p| p.1)},
             "view": {"height": self.height, "full": self.full},
+            "known": self.known, "guided": self.guided, "order": self.order, "monitor_order": self.monitor_order, "language": self.language,
+            "theme": match self.theme { Theme::Auto => "auto", Theme::Light => "light", Theme::Dark => "dark" },
+            "update": {"auto": self.auto_update, "skip": self.skip},
         });
         let temporary = path.with_extension("tmp");
         std::fs::write(&temporary, serde_json::to_vec_pretty(&value)?)?;
@@ -130,8 +184,37 @@ impl Settings {
         (0..self.count).map(side_id).collect()
     }
 
+    /// 按用户排好的顺序。
+    pub fn ordered(&self) -> Vec<String> {
+        arrange(self.sides(), &self.order, |s| s)
+    }
+
     pub fn name(&self, side: &str) -> String {
-        self.names.get(side).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("电脑 {side}"))
+        self.names.get(side).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| tf("电脑 {}", &[&side]))
+    }
+
+    /// 记住一台电脑的地址，最近的在前。
+    pub fn meet(&mut self, address: IpAddr) {
+        if !self.known.contains(&address) {
+            self.known.insert(0, address);
+            self.known.truncate(16);
+        }
+    }
+
+    /// 本机的名字：自己起的，没有时用系统里的电脑名。
+    pub fn my_name(&self) -> String {
+        let given = self.names.get(&self.this_pc).filter(|n| !n.is_empty()).cloned();
+        given.unwrap_or_else(|| {
+            let host = hostname::get().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
+            clean_name(host.trim_end_matches(".local"))
+        })
+    }
+
+    /// 刚好够列出这些代号，以及设过名字或接口的电脑。
+    pub fn fit_count<'a>(&'a self, more: impl Iterator<Item = &'a String>) -> usize {
+        let used = self.names.iter().filter(|(_, n)| !n.is_empty()).map(|(s, _)| s);
+        let used = used.chain(self.inputs.values().flat_map(|sides| sides.keys())).chain([&self.this_pc]).chain(more);
+        used.map(|side| side.bytes().fold(0, |n, b| n * 26 + (b - b'A') as usize + 1)).max().unwrap_or(0).clamp(2, 1000)
     }
 
     pub fn targets(&self, side: &str) -> BTreeMap<String, u8> {

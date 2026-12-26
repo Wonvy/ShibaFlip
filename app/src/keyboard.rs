@@ -5,6 +5,11 @@ use std::collections::BTreeSet;
 const CTRL: [u8; 3] = [0x11, 0xA2, 0xA3];
 const ALT: [u8; 3] = [0x12, 0xA4, 0xA5];
 
+/// 快捷键的叫法。
+pub fn label(key: &str) -> String {
+    if cfg!(target_os = "macos") { format!("⌃⌥{key}") } else { format!("Ctrl+Alt+{key}") }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Route {
     /// 本机照常处理。
@@ -70,6 +75,8 @@ impl KeyFilter {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub use mac::{Hook, start_shortcuts};
 #[cfg(windows)]
 pub use hook::{Hook, start_shortcuts};
 
@@ -77,7 +84,7 @@ pub use hook::{Hook, start_shortcuts};
 mod hook {
     use super::*;
     use crate::viewer::Remote;
-    use crate::{Event, Notify, settings::side_id};
+    use crate::{Event, Notify, lang::tf};
     use serde_json::json;
     use std::sync::{Mutex, OnceLock};
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -139,7 +146,7 @@ mod hook {
                     Ok(_) => pump(|_| ()),
                     Err(error) => {
                         let state = STATE.get().unwrap().lock().unwrap();
-                        (state.notify)(Event::Say(format!("无法接管键盘：{}", error.message())));
+                        (state.notify)(Event::Say(tf("无法接管键盘：{}", &[&error.message()])));
                     }
                 }
             });
@@ -154,7 +161,7 @@ mod hook {
         }
     }
 
-    /// Ctrl+Alt+1 到 9 切换电脑，Ctrl+Alt+0 显示或隐藏悬浮条。
+    /// Ctrl+Alt+1 到 9 切到悬浮条上的第几台电脑，Ctrl+Alt+0 显示或隐藏悬浮条。
     pub fn start_shortcuts(notify: Notify) {
         std::thread::spawn(move || {
             let mut busy = vec![];
@@ -165,8 +172,7 @@ mod hook {
                 }
             }
             if let Some(number) = busy.first() {
-                let what = if *number == 0 { "显示悬浮条".to_string() } else { format!("切到 {}", side_id(*number as usize - 1)) };
-                notify(Event::Say(format!("快捷键 Ctrl+Alt+{number}（{what}）被其他软件占用")));
+                notify(Event::Say(tf("快捷键 {} 被其他软件占用", &[&label(&number.to_string())])));
             }
             pump(|message| {
                 if message.message == WM_HOTKEY {
@@ -177,9 +183,223 @@ mod hook {
     }
 }
 
+/// 键码对照，以及 Mac 上接管键盘和全局快捷键的做法。对照表在哪个系统上都能测试。
+#[cfg(any(target_os = "macos", test))]
+pub mod mac {
+    /// (Windows 键码, Mac 键码)。Win 键当作 Command，Alt 当作 Option。一边有重复时用排在前面的。
+    #[rustfmt::skip]
+    const CODES: [(u8, u16); 114] = [
+        (0x41, 0x00), (0x53, 0x01), (0x44, 0x02), (0x46, 0x03), (0x48, 0x04), (0x47, 0x05), (0x5A, 0x06), (0x58, 0x07),
+        (0x43, 0x08), (0x56, 0x09), (0x42, 0x0B), (0x51, 0x0C), (0x57, 0x0D), (0x45, 0x0E), (0x52, 0x0F), (0x59, 0x10),
+        (0x54, 0x11), (0x31, 0x12), (0x32, 0x13), (0x33, 0x14), (0x34, 0x15), (0x36, 0x16), (0x35, 0x17), (0xBB, 0x18),
+        (0x39, 0x19), (0x37, 0x1A), (0xBD, 0x1B), (0x38, 0x1C), (0x30, 0x1D), (0xDD, 0x1E), (0x4F, 0x1F), (0x55, 0x20),
+        (0xDB, 0x21), (0x49, 0x22), (0x50, 0x23), (0x0D, 0x24), (0x4C, 0x25), (0x4A, 0x26), (0xDE, 0x27), (0x4B, 0x28),
+        (0xBA, 0x29), (0xDC, 0x2A), (0xBC, 0x2B), (0xBF, 0x2C), (0x4E, 0x2D), (0x4D, 0x2E), (0xBE, 0x2F), (0x09, 0x30),
+        (0x20, 0x31), (0xC0, 0x32), (0x08, 0x33), (0x1B, 0x35), (0x5C, 0x36), (0x5B, 0x37), (0xA0, 0x38), (0x14, 0x39),
+        (0xA4, 0x3A), (0xA2, 0x3B), (0xA1, 0x3C), (0xA5, 0x3D), (0xA3, 0x3E), (0x10, 0x38), (0x11, 0x3B), (0x12, 0x3A),
+        (0x80, 0x40), (0x6E, 0x41), (0x6A, 0x43), (0x6B, 0x45), (0x90, 0x47), (0x6F, 0x4B), (0x0D, 0x4C), (0x6D, 0x4E),
+        (0x81, 0x4F), (0x82, 0x50), (0x60, 0x52), (0x61, 0x53), (0x62, 0x54), (0x63, 0x55), (0x64, 0x56), (0x65, 0x57),
+        (0x66, 0x58), (0x67, 0x59), (0x83, 0x5A), (0x68, 0x5B), (0x69, 0x5C), (0x74, 0x60), (0x75, 0x61), (0x76, 0x62),
+        (0x72, 0x63), (0x77, 0x64), (0x78, 0x65), (0x7A, 0x67), (0x7C, 0x69), (0x7F, 0x6A), (0x7D, 0x6B), (0x79, 0x6D),
+        (0x7B, 0x6F), (0x7E, 0x71), (0x2D, 0x72), (0x24, 0x73), (0x21, 0x74), (0x2E, 0x75), (0x73, 0x76), (0x23, 0x77),
+        (0x71, 0x78), (0x22, 0x79), (0x70, 0x7A), (0x25, 0x7B), (0x27, 0x7C), (0x28, 0x7D), (0x26, 0x7E), (0xE2, 0x0A),
+        (0x5D, 0x6E), (0x6C, 0x41),
+    ];
+
+    /// 修饰键：(Mac 键码, 通用标记, 区分左右的标记)。
+    pub const MODIFIERS: [(u16, u64, u64); 8] = [
+        (0x38, 0x2_0000, 0x2),
+        (0x3C, 0x2_0000, 0x4),
+        (0x3B, 0x4_0000, 0x1),
+        (0x3E, 0x4_0000, 0x2000),
+        (0x3A, 0x8_0000, 0x20),
+        (0x3D, 0x8_0000, 0x40),
+        (0x37, 0x10_0000, 0x8),
+        (0x36, 0x10_0000, 0x10),
+    ];
+
+    pub fn code_of(key: u8) -> Option<u16> {
+        CODES.iter().find(|c| c.0 == key).map(|c| c.1)
+    }
+
+    pub fn key_of(code: u16) -> Option<u8> {
+        CODES.iter().find(|c| c.1 == code).map(|c| c.0)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub use system::{Hook, start_shortcuts};
+
+    #[cfg(target_os = "macos")]
+    mod system {
+        use super::super::{KeyFilter, Route, label};
+        use super::*;
+        use crate::viewer::Remote;
+        use crate::{Event, Notify, Shortcut, lang::tf};
+        use block2::RcBlock;
+        use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
+        use objc2_core_graphics::{CGEvent, CGEventField};
+        use serde_json::json;
+        use std::ffi::c_void;
+        use std::ptr::{NonNull, null_mut};
+        use std::sync::{Arc, Mutex};
+
+        struct State {
+            filter: KeyFilter,
+            remote: Option<Remote>,
+            notify: Notify,
+        }
+
+        impl State {
+            /// 返回 true 表示本机不要再处理这个键。
+            fn handle(&mut self, key: u8, down: bool) -> bool {
+                match self.filter.route(key, down) {
+                    Route::Local => false,
+                    Route::Drop => true,
+                    Route::Remote => {
+                        if let Some(remote) = &self.remote {
+                            remote.send(json!({"k": [key, down]}));
+                        }
+                        true
+                    }
+                    Route::Shortcut(shortcut) => {
+                        (self.notify)(Event::Shortcut(shortcut));
+                        true
+                    }
+                }
+            }
+
+            fn event(&mut self, event: &NSEvent) -> bool {
+                // 自己模拟出来的键放过，否则两台互相远程时会绕圈
+                let source = event.CGEvent().map(|e| CGEvent::integer_value_field(Some(&e), CGEventField::EventSourceUnixProcessID));
+                if source == Some(std::process::id() as i64) {
+                    return false;
+                }
+                let code = event.keyCode();
+                let Some(key) = key_of(code) else { return self.remote.is_some() };
+                if event.r#type() != NSEventType::FlagsChanged {
+                    return self.handle(key, event.r#type() == NSEventType::KeyDown);
+                }
+                if key == 0x14 {
+                    return self.handle(key, true) | self.handle(key, false); // 大写锁定只在变化时来一声
+                }
+                let Some((_, general, exact)) = MODIFIERS.iter().find(|m| m.0 == code) else { return false };
+                let flags = event.modifierFlags().0 as u64;
+                let sided = MODIFIERS.iter().any(|m| flags & m.2 != 0);
+                let down = flags & if sided { *exact } else { *general } != 0;
+                if !down && matches!(key, 0x5B | 0x5C) {
+                    // 按着 Command 时，系统有时不报告其他键松开了
+                    for stuck in self.filter.down.clone().into_iter().filter(|k| code_of(*k).is_none_or(|c| MODIFIERS.iter().all(|m| m.0 != c))) {
+                        self.handle(stuck, false);
+                    }
+                }
+                self.handle(key, down)
+            }
+        }
+
+        /// 只看得到发给本软件的按键，所以不需要额外权限。Command+Tab 等由系统先处理，不会发给对方。
+        pub struct Hook(Arc<Mutex<State>>);
+
+        impl Hook {
+            /// 要在主线程调用。
+            pub fn start(notify: Notify) -> Self {
+                let state = Arc::new(Mutex::new(State { filter: KeyFilter::default(), remote: None, notify }));
+                let shared = state.clone();
+                let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+                    let taken = shared.lock().unwrap().event(unsafe { event.as_ref() });
+                    if taken { null_mut() } else { event.as_ptr() }
+                });
+                let mask = NSEventMask::KeyDown | NSEventMask::KeyUp | NSEventMask::FlagsChanged;
+                // 软件开着就一直需要，所以不取消
+                std::mem::forget(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) });
+                Self(state)
+            }
+
+            /// 远程窗口在最前面时传 Some，其他时候传 None。
+            pub fn capture(&self, remote: Option<Remote>) {
+                let mut state = self.0.lock().unwrap();
+                state.filter.activate(remote.is_some());
+                state.remote = remote;
+            }
+        }
+
+        // ---- 全局快捷键：Carbon 的老接口，不需要权限 ----
+        #[repr(C)]
+        struct HotKeyId {
+            signature: u32,
+            id: u32,
+        }
+
+        #[repr(C)]
+        struct EventKind {
+            class: u32,
+            kind: u32,
+        }
+
+        type Handler = extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+
+        #[link(name = "Carbon", kind = "framework")]
+        unsafe extern "C" {
+            fn GetEventDispatcherTarget() -> *mut c_void;
+            fn InstallEventHandler(target: *mut c_void, handler: Handler, count: usize, kinds: *const EventKind, data: *mut c_void, out: *mut *mut c_void) -> i32;
+            fn RegisterEventHotKey(code: u32, modifiers: u32, id: HotKeyId, target: *mut c_void, options: u32, out: *mut *mut c_void) -> i32;
+            fn GetEventParameter(event: *mut c_void, name: u32, kind: u32, actual: *mut u32, size: usize, actual_size: *mut usize, data: *mut c_void) -> i32;
+        }
+
+        const fn four(text: &[u8; 4]) -> u32 {
+            u32::from_be_bytes(*text)
+        }
+
+        extern "C" fn on_hot_key(_: *mut c_void, event: *mut c_void, data: *mut c_void) -> i32 {
+            let mut id = HotKeyId { signature: 0, id: 0 };
+            let size = size_of::<HotKeyId>();
+            let read = unsafe {
+                GetEventParameter(event, four(b"----"), four(b"hkid"), null_mut(), size, null_mut(), (&raw mut id).cast())
+            };
+            if read == 0 && id.signature == four(b"SFlp") && id.id < 10 {
+                let notify = unsafe { &*(data as *const Notify) };
+                notify(Event::Shortcut(Shortcut::Number(id.id as u8)));
+            }
+            0
+        }
+
+        /// Control+Option+数字：1 到 9 切到悬浮条上的第几台电脑，0 显示或隐藏悬浮条。要在主线程调用。
+        pub fn start_shortcuts(notify: Notify) {
+            let data = Box::into_raw(Box::new(notify.clone())).cast(); // 一直要用，不释放
+            let kind = EventKind { class: four(b"keyb"), kind: 5 };
+            let mut busy = None;
+            unsafe {
+                let target = GetEventDispatcherTarget();
+                InstallEventHandler(target, on_hot_key, 1, &kind, data, null_mut());
+                for number in (0..10u8).rev() {
+                    let code = code_of(0x30 + number).unwrap_or_default() as u32;
+                    let id = HotKeyId { signature: four(b"SFlp"), id: number as u32 };
+                    let mut key = null_mut();
+                    // 0x1800 是 Control + Option
+                    if RegisterEventHotKey(code, 0x1800, id, target, 0, &mut key) != 0 {
+                        busy = Some(number);
+                    }
+                }
+            }
+            if let Some(number) = busy {
+                notify(Event::Say(tf("快捷键 {} 被其他软件占用", &[&label(&number.to_string())])));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_codes_go_both_ways() {
+        use mac::{code_of, key_of};
+        assert_eq!((code_of(b'A'), code_of(b'0'), key_of(0x7E)), (Some(0), Some(0x1D), Some(0x26)));
+        for key in (0x30..=0x39).chain(0x41..=0x5A).chain(0x70..=0x83).chain(0x60..=0x69) {
+            assert_eq!(key_of(code_of(key).unwrap()), Some(key), "{key:x}");
+        }
+        assert_eq!((key_of(0x37), key_of(0x3A), key_of(0x3B)), (Some(0x5B), Some(0xA4), Some(0xA2)));
+    }
 
     #[test]
     fn routes() {

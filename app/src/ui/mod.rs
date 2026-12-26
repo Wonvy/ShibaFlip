@@ -1,16 +1,20 @@
 //! 界面。悬浮条是根窗口，其他窗口都附在它下面。
 mod bar;
+mod guide;
 mod remote;
 mod setup;
+mod sort;
+mod update;
 mod window;
 
 use eframe::egui::{self, Color32, Context, FontId, Pos2, Ui, ViewportId, vec2};
 use shibaflip::device::{BoxEvent, Device};
 use shibaflip::geometry::{Area, containing};
 use shibaflip::keyboard;
-use shibaflip::lan::{Info, Lan};
+use shibaflip::lan::{Info, Lan, Peer};
+use shibaflip::lang::{self, t, tf};
 use shibaflip::monitors::{Monitor, Monitors, SystemMonitors};
-use shibaflip::settings::{Settings, side_id};
+use shibaflip::settings::{Settings, Theme};
 use shibaflip::switcher::{Hands, flip};
 use shibaflip::viewer::Stream;
 use shibaflip::{Event, Notify, Shortcut, code, control, desktop, host, link};
@@ -18,17 +22,35 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
+use std::time::Duration;
 
-// 极简：只用黑、白、灰。深色表示"这台电脑"和主要按钮
-const PAPER: Color32 = Color32::WHITE;
-const SOFT: Color32 = Color32::from_gray(0xF3);
-const INK: Color32 = Color32::from_gray(0x1A);
-const MUTED: Color32 = Color32::from_gray(0x76);
+// 极简：只用黑、白、灰。ink 表示"这台电脑"和主要按钮
+static DARK: AtomicBool = AtomicBool::new(false);
+
+fn shade(light: u8, dark: u8) -> Color32 {
+    Color32::from_gray(if DARK.load(Ordering::Relaxed) { dark } else { light })
+}
+fn paper() -> Color32 {
+    shade(0xFF, 0x1B)
+}
+fn soft() -> Color32 {
+    shade(0xF3, 0x2A)
+}
+fn ink() -> Color32 {
+    shade(0x1A, 0xEE)
+}
+fn muted() -> Color32 {
+    shade(0x76, 0x99)
+}
 const ALERT: Color32 = Color32::from_rgb(0xD0, 0x30, 0x30);
 
-static ICON: LazyLock<Arc<egui::IconData>> = LazyLock::new(|| Arc::new(icon()));
+static ICON: LazyLock<Arc<egui::IconData>> = LazyLock::new(|| {
+    // Mac 用软件包里带圆角的图标
+    Arc::new(if cfg!(target_os = "macos") { Default::default() } else { icon() })
+});
 
 struct Parts {
     device: Arc<Device>,
@@ -63,12 +85,12 @@ struct App {
     monitors: Arc<dyn Monitors>,
     lan: Option<Arc<Lan>>,
     host: Option<host::Host>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     hook: keyboard::Hook,
     /// 盒子上各台电脑有没有电。
     power: BTreeMap<String, bool>,
     /// 局域网里的其他电脑。
-    places: BTreeMap<String, SocketAddr>,
+    places: BTreeMap<String, Peer>,
     scanned: Vec<Monitor>,
     busy: bool,
     status: String,
@@ -78,6 +100,11 @@ struct App {
     draft: Option<setup::Draft>,
     bar: bar::Bar,
     view: Option<remote::View>,
+    cards: sort::Sort,
+    columns: sort::Sort,
+    updates: update::Updates,
+    guide: Option<guide::Guide>,
+    languages: Vec<String>,
 }
 
 pub fn run() -> eframe::Result {
@@ -102,13 +129,13 @@ impl App {
         });
         let path = Settings::default_path();
         let settings = Settings::load(&path);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         keyboard::start_shortcuts(notify.clone());
         let mut app = Self {
-            main_open: !settings.bar_shown || !path.exists(), // 第一次运行时要让人看到设置在哪
+            main_open: !settings.bar_shown,
             device: Arc::new(Device::start(notify.clone())),
             monitors: Arc::new(SystemMonitors),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             hook: keyboard::Hook::start(notify.clone()),
             settings,
             path,
@@ -125,11 +152,30 @@ impl App {
             draft: None,
             bar: Default::default(),
             view: None,
+            cards: Default::default(),
+            columns: Default::default(),
+            updates: Default::default(),
+            guide: None,
+            languages: imported_names(),
             notify,
         };
         let _ = control::listen(control::PORT, app.notify.clone()); // 端口被占用时只影响命令行切换
         app.start_lan();
         app.scan();
+        app.show_theme(ctx);
+        #[cfg(target_os = "macos")]
+        desktop::mac::watch_mouse(app.notify.clone());
+        if !app.settings.guided {
+            app.open_guide(ctx);
+        }
+        let notify = app.notify.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(5));
+            loop {
+                notify(Event::UpdateDue);
+                thread::sleep(Duration::from_secs(24 * 3600));
+            }
+        });
         app
     }
 
@@ -139,7 +185,7 @@ impl App {
 
     fn save(&mut self) {
         if let Err(error) = self.settings.save(&self.path) {
-            self.say(format!("设置保存失败：{error}"));
+            self.say(tf("设置保存失败：{}", &[&error]));
         }
     }
 
@@ -154,7 +200,7 @@ impl App {
             let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, link::PORT));
             match host::Host::start(&pair_code, desktop, self.notify.clone(), address) {
                 Ok(host) => self.host = Some(host),
-                Err(error) => self.say(format!("远程没有启动：{error}")),
+                Err(error) => self.say(tf("远程没有启动：{}", &[&error])),
             }
         }
         if !pair_code.is_empty() {
@@ -162,10 +208,12 @@ impl App {
                 side: self.settings.this_pc.clone(),
                 port: self.host.as_ref().map_or(0, |h| h.port()),
                 place: self.settings.place,
+                name: self.settings.my_name(),
+                known: self.settings.known.clone(),
             };
             match Lan::start(&pair_code, info, self.notify.clone()) {
                 Ok(lan) => self.lan = Some(lan),
-                Err(error) => self.say(format!("局域网联动没有启动：{error}")),
+                Err(error) => self.say(tf("局域网联动没有启动：{}", &[&error])),
             }
         }
     }
@@ -183,12 +231,12 @@ impl App {
     /// 那台电脑的地址，或不能看的原因。
     fn reach(&self, side: &str) -> Result<SocketAddr, &'static str> {
         if !code::is_strong(&self.settings.lan_code) {
-            return Err("请在设置里生成配对码");
+            return Err(t("还没有连接电脑，点一下开始"));
         }
         match self.places.get(side) {
-            None => Err("离线"),
-            Some(place) if place.port() == 0 => Err("对方没有允许远程"),
-            Some(place) => Ok(*place),
+            None => Err(t("离线。那台电脑要开着 ShibaFlip，并连着同一个路由器")),
+            Some(peer) if peer.address.port() == 0 => Err(t("对方没有允许远程，请在那台电脑的设置里勾选")),
+            Some(peer) => Ok(peer.address),
         }
     }
 
@@ -210,9 +258,12 @@ impl App {
         if side == self.settings.this_pc {
             return self.close_view();
         }
+        if !code::is_strong(&self.settings.lan_code) {
+            return self.open_guide(ctx);
+        }
         match self.reach(side) {
             Err(reason) => {
-                let text = format!("{}：{reason}", self.settings.name(side));
+                let text = format!("{}: {reason}", self.settings.name(side));
                 self.bar.hint(&text);
                 self.say(text);
             }
@@ -229,17 +280,43 @@ impl App {
             return;
         }
         if !self.settings.sides().iter().any(|s| s == side) {
-            return self.say(format!("设置里只有 {} 台电脑，还没有添加 {side}", self.settings.count));
+            return self.say(tf("设置里只有 {} 台电脑，还没有添加 {}", &[&self.settings.count, &side]));
         }
         self.busy = true;
-        self.say("正在切换…");
+        self.say(t("正在切换…"));
         let parts = Parts { device: self.device.clone(), monitors: self.monitors.clone(), lan: self.lan.clone() };
         let (settings, power, side) = (self.settings.clone(), self.power.clone(), side.to_string());
         let notify = self.notify.clone();
         thread::spawn(move || {
             let work = std::panic::AssertUnwindSafe(|| flip(&settings, &power, &parts, &side, relay));
-            notify(Event::Done(std::panic::catch_unwind(work).unwrap_or_else(|_| "切换失败".into())));
+            notify(Event::Done(std::panic::catch_unwind(work).unwrap_or_else(|_| t("切换失败").into())));
         });
+    }
+
+    /// 设置窗口开着时，也显示在那里。
+    fn note(&mut self, text: String) {
+        if let Some(draft) = &mut self.draft {
+            draft.hint = text.clone();
+        }
+        self.say(text);
+    }
+
+    fn show_theme(&self, ctx: &Context) {
+        ctx.set_theme(match self.settings.theme {
+            Theme::Auto => egui::ThemePreference::System,
+            Theme::Light => egui::ThemePreference::Light,
+            Theme::Dark => egui::ThemePreference::Dark,
+        });
+    }
+
+    fn set_language(&mut self, choice: String) {
+        lang::choose(&choice, &lang::folder());
+        self.settings.language = choice;
+        self.status.clear();
+        self.save();
+        if let Some(draft) = &mut self.draft {
+            draft.hint = String::new();
+        }
     }
 
     fn show_bar(&mut self, on: bool) {
@@ -256,11 +333,11 @@ impl App {
             Event::LanFlip(side) => self.flip(&side, false),
             Event::Show => self.show_main(ctx),
             Event::Say(text) => self.say(text),
+            Event::Note(text) => self.note(text),
             Event::Shortcut(Shortcut::Number(0)) => self.show_bar(!self.settings.bar_shown),
             Event::Shortcut(Shortcut::Number(number)) => {
-                let side = side_id(number as usize - 1);
-                if self.settings.sides().contains(&side) {
-                    self.go(&side, ctx);
+                if let Some(side) = self.settings.ordered().get(number as usize - 1) {
+                    self.go(side, ctx);
                 }
             }
             Event::Shortcut(Shortcut::Full) => self.set_full(!self.settings.full),
@@ -271,15 +348,14 @@ impl App {
                 }
                 self.say(text);
             }
-            Event::Peers(0) => self.say("局域网里暂时没有其他电脑"),
-            Event::Peers(count) => self.say(format!("局域网里有 {count} 台电脑在联动")),
+            Event::Peers(0) => self.say(t("局域网里暂时没有其他电脑")),
+            Event::Peers(count) => self.say(tf("局域网里有 {} 台电脑在联动", &[&count])),
             Event::Sides(places) => {
-                if places.contains_key(&self.settings.this_pc) {
-                    let side = &self.settings.this_pc;
-                    self.say(format!("局域网里还有一台也设成了 {side}，请在设置里改掉一台"));
-                }
-                self.places = places;
+                self.meet_places(places);
             }
+            Event::Clash => self.change_side(),
+            Event::WrongClock => self.say(t("有一台电脑的时间不准，请把两台的时钟都设成自动对时")),
+            Event::Paired(result) => self.paired(result, ctx),
             Event::Place(place) => {
                 if self.settings.accept_place(place) {
                     if let Some(lan) = &self.lan {
@@ -291,11 +367,11 @@ impl App {
             }
             Event::Viewers(operating, watching) => {
                 if operating != self.operating {
-                    self.say(if operating > 0 { "有电脑正在操作本机" } else { "" });
+                    self.say(if operating > 0 { t("有电脑正在操作本机") } else { "" });
                 }
                 (self.operating, self.watching) = (operating, watching);
             }
-            Event::Monitors(Err(error)) => self.say(format!("读取显示器失败：{error}")),
+            Event::Monitors(Err(error)) => self.say(tf("读取显示器失败：{}", &[&error])),
             Event::Monitors(Ok(found)) => {
                 let usable = found.iter().filter(|m| m.current.is_some()).count();
                 self.scanned = found;
@@ -303,8 +379,21 @@ impl App {
                     draft.fill(&self.scanned);
                 }
                 if !self.device.is_connected() && usable > 0 {
-                    self.say(format!("找到 {usable} 台可切换的显示器"));
+                    self.say(tf("找到 {} 台可切换的显示器", &[&usable]));
                 }
+            }
+            Event::UpdateDue if self.settings.auto_update => self.check_update(false),
+            Event::UpdateDue => {}
+            Event::Update(result, asked) => self.update_checked(result, asked),
+            Event::Progress(share) => self.updates.progress(share),
+            Event::Installed(result) => self.update_installed(result, ctx),
+            Event::Language(Ok(name)) => {
+                self.languages = imported_names();
+                self.set_language(name);
+            }
+            Event::Language(Err(error)) => {
+                let text = tf("语言没有导入：{}", &[&error]);
+                self.note(text);
             }
             Event::Box(event) => self.handle_box(event),
         }
@@ -312,12 +401,12 @@ impl App {
 
     fn handle_box(&mut self, event: BoxEvent) {
         match event {
-            BoxEvent::Connected => self.say("盒子已连接"),
-            BoxEvent::Disconnected => self.say("盒子不在这台电脑上（可能已切走）"),
+            BoxEvent::Connected => self.say(t("盒子已连接")),
+            BoxEvent::Disconnected => self.say(t("盒子不在这台电脑上（可能已切走）")),
             BoxEvent::Request(side) => self.flip(&side, true),
             BoxEvent::Switched(_) => {}
-            BoxEvent::Error(text) if text == "NOPOWER" => self.say("目标电脑没有通电或没接线"),
-            BoxEvent::Error(text) => self.say(format!("盒子报错：{text}")),
+            BoxEvent::Error(text) if text == "NOPOWER" => self.say(t("目标电脑没有通电或没接线")),
+            BoxEvent::Error(text) => self.say(tf("盒子报错：{}", &[&text])),
             BoxEvent::State(active, power) => {
                 self.power = power;
                 // 能和盒子说话的，一定是当前接通的那台，所以可以自动认出自己是哪一台
@@ -340,7 +429,7 @@ impl App {
         let (x, y) = self.settings.bar_at.unwrap_or_default();
         containing(&desktop::screens(), x, y).unwrap_or_else(|| {
             let size = ctx.input_for(ViewportId::ROOT, |i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
-            let size = size * ctx.input_for(ViewportId::ROOT, |i| i.pixels_per_point);
+            let size = size * unit(ctx);
             Area::new(0, 0, size.x as i32, size.y as i32)
         })
     }
@@ -361,41 +450,52 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        DARK.store(ctx.theme() == egui::Theme::Dark, Ordering::Relaxed);
         self.bar_ui(ui, frame);
         self.view_window(&ctx);
         self.main_window(&ctx);
         self.setup_window(&ctx);
+        self.guide_window(&ctx);
+        self.update_window(&ctx);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [1.0; 4]
+        paper().to_normalized_gamma_f32()
     }
 }
 
 fn style(ctx: &Context) {
-    ctx.set_theme(egui::Theme::Light);
-    ctx.all_styles_mut(|style| {
-        let visuals = &mut style.visuals;
-        (visuals.panel_fill, visuals.window_fill, visuals.extreme_bg_color) = (PAPER, PAPER, SOFT);
-        visuals.override_text_color = Some(INK);
-        visuals.selection.bg_fill = Color32::from_gray(0xD8);
-        visuals.selection.stroke.color = INK;
-        visuals.popup_shadow = egui::Shadow::NONE;
-        let widgets = &mut visuals.widgets;
-        for (state, fill) in
-            [(&mut widgets.inactive, 0xF3), (&mut widgets.hovered, 0xE8), (&mut widgets.active, 0xDC), (&mut widgets.open, 0xE8)]
-        {
-            (state.bg_fill, state.weak_bg_fill) = (Color32::from_gray(fill), Color32::from_gray(fill));
-            state.bg_stroke = egui::Stroke::NONE;
-            state.corner_radius = 6.into();
-            state.expansion = 0.0;
-        }
-        style.spacing.button_padding = vec2(12.0, 5.0);
-        style.spacing.item_spacing = vec2(8.0, 8.0);
-        for font in style.text_styles.values_mut() {
-            *font = FontId::proportional(13.0);
-        }
-    });
+    for (theme, dark) in [(egui::Theme::Light, false), (egui::Theme::Dark, true)] {
+        let shade = |light: u8, night: u8| Color32::from_gray(if dark { night } else { light });
+        ctx.style_mut_of(theme, |style| {
+            let visuals = &mut style.visuals;
+            (visuals.panel_fill, visuals.window_fill) = (shade(0xFF, 0x1B), shade(0xFF, 0x22));
+            visuals.extreme_bg_color = shade(0xF3, 0x2A);
+            visuals.override_text_color = Some(shade(0x1A, 0xEE));
+            visuals.selection.bg_fill = shade(0xD8, 0x4C);
+            visuals.selection.stroke.color = shade(0x1A, 0xEE);
+            visuals.text_cursor.stroke.color = shade(0x1A, 0xEE);
+            visuals.popup_shadow = egui::Shadow::NONE;
+            let widgets = &mut visuals.widgets;
+            for (state, light, night) in [
+                (&mut widgets.inactive, 0xF3, 0x2A),
+                (&mut widgets.hovered, 0xE8, 0x36),
+                (&mut widgets.active, 0xDC, 0x42),
+                (&mut widgets.open, 0xE8, 0x36),
+            ] {
+                (state.bg_fill, state.weak_bg_fill) = (shade(light, night), shade(light, night));
+                state.bg_stroke = egui::Stroke::NONE;
+                state.fg_stroke.color = shade(0x1A, 0xEE);
+                state.corner_radius = 6.into();
+                state.expansion = 0.0;
+            }
+            style.spacing.button_padding = vec2(12.0, 5.0);
+            style.spacing.item_spacing = vec2(8.0, 8.0);
+            for font in style.text_styles.values_mut() {
+                *font = FontId::proportional(13.0);
+            }
+        });
+    }
 }
 
 /// 黑白各一半的方块，和悬浮条一个样子。
@@ -420,9 +520,45 @@ fn floating(title: &str) -> egui::ViewportBuilder {
         .with_taskbar(false)
 }
 
-/// 把当前窗口放到真实像素坐标 (x, y)。位置已经对了就什么也不做。
+/// 界面的一点等于桌面坐标的几格。Windows 的桌面用真实像素，Mac 的桌面本来就按点算。
+fn unit(ctx: &Context) -> f32 {
+    if cfg!(target_os = "macos") { 1.0 } else { ctx.pixels_per_point() }
+}
+
+/// 当前窗口在桌面上占多大。
+fn footprint(ctx: &Context) -> (i32, i32) {
+    let size = ctx.input(|i| i.viewport_rect().size()) * unit(ctx);
+    (size.x.round() as i32, size.y.round() as i32)
+}
+
+/// 鼠标在当前窗口里的位置，不在里面时为 None。Mac 不告诉没有激活的窗口鼠标在哪，所以自己算。
+fn mouse(ctx: &Context) -> Option<Pos2> {
+    let area = ctx.input(|i| i.viewport_rect());
+    let spot = if cfg!(target_os = "macos") {
+        let corner = ctx.input(|i| i.viewport().outer_rect)?.min;
+        desktop::cursor().map(|(x, y)| Pos2::new(x as f32 + 0.5, y as f32 + 0.5) - corner.to_vec2())
+    } else {
+        ctx.input(|i| i.pointer.latest_pos())
+    };
+    spot.filter(|p| area.contains(*p))
+}
+
+fn imported_names() -> Vec<String> {
+    lang::imported(&lang::folder()).into_iter().map(|p| p.name).collect()
+}
+
+/// 刚出现时从 0 平滑地变到 1。
+fn appear(ctx: &Context, since: std::time::Instant) -> f32 {
+    let share = (since.elapsed().as_secs_f32() / 0.16).min(1.0);
+    if share < 1.0 {
+        ctx.request_repaint();
+    }
+    egui::emath::easing::cubic_out(share)
+}
+
+/// 把当前窗口放到桌面坐标 (x, y)。位置已经对了就什么也不做。
 fn put_at(ctx: &Context, x: i32, y: i32) -> bool {
-    let (scale, now) = ctx.input(|i| (i.pixels_per_point, i.viewport().outer_rect.map(|r| r.min)));
+    let (scale, now) = (unit(ctx), ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)));
     let there = now.is_some_and(|p| (p.x * scale).round() as i32 == x && (p.y * scale).round() as i32 == y);
     if !there {
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(x as f32, y as f32) / scale));

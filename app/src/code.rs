@@ -26,6 +26,20 @@ pub fn generate() -> String {
     group(&text)
 }
 
+/// 把双方算出的钥匙写成配对码的样子。
+pub fn from_secret(secret: &[u8]) -> String {
+    let mut text = String::new();
+    for round in 0u32.. {
+        let block = Sha256::new().chain_update("ShibaFlip pair").chain_update(secret).chain_update(round.to_be_bytes()).finalize();
+        // 只取低 5 位里落在范围内的，保证每个字符机会相同
+        text.extend(block.iter().filter_map(|b| ALPHABET.get((b & 31) as usize)).map(|c| *c as char));
+        if text.len() >= LENGTH && is_strong(&text[text.len() - LENGTH..]) {
+            break;
+        }
+    }
+    group(&text[text.len() - LENGTH..])
+}
+
 fn group(text: &str) -> String {
     text.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("-")
 }
@@ -60,6 +74,9 @@ mod tests {
         assert_ne!(code, generate());
         assert_eq!(tidy(&format!(" {} ", code.to_lowercase().replace('-', " "))), code);
         assert_eq!(tidy(" 我的 code "), "我的 code");
+        assert_eq!(from_secret(b"x"), from_secret(b"x"));
+        assert_ne!(from_secret(b"x"), from_secret(b"y"));
+        assert!((0..500u32).all(|n| is_strong(&from_secret(&n.to_be_bytes()))));
         for weak in ["", "123456", "AAAAAAAAAAAAAAAAAAAA", "ABABABABABABABABABAB", &code[1..]] {
             assert!(!is_strong(weak), "{weak}");
         }

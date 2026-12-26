@@ -7,19 +7,24 @@ use shibaflip::settings::{HEIGHTS, now};
 use shibaflip::viewer::State;
 use std::time::{Duration, Instant};
 
+const BAR: &str = "ShibaFlip-bar";
 const PER_ROW: usize = 12;
 const CELL: egui::Vec2 = vec2(18.0, 14.0);
 const PREVIEW: egui::Vec2 = vec2(320.0, 180.0);
-const MENU: egui::Vec2 = vec2(210.0, 196.0);
+const MENU: egui::Vec2 = vec2(210.0, 222.0);
 const GAP: f32 = 4.0;
+/// 弹出时从下面这么远滑上来。
+const SLIDE: f32 = 8.0;
 
 pub fn builder() -> egui::ViewportBuilder {
-    floating("ShibaFlip-bar").with_active(false)
+    // Mac 用第一个标题当软件的名字，所以稍后再改成悬浮条自己的
+    floating(if cfg!(target_os = "macos") { "ShibaFlip" } else { BAR }).with_active(false)
 }
 
 struct Preview {
     side: String,
     screen: Result<(Stream, Screen), &'static str>,
+    since: Instant,
 }
 
 #[derive(Default)]
@@ -37,11 +42,14 @@ pub struct Bar {
     preview: Option<Preview>,
     menu: Option<Menu>,
     hint: Option<(String, Instant)>,
+    /// 深色的那一格现在画在哪里。
+    block: Option<egui::Vec2>,
 }
 
 #[derive(Default)]
 struct Menu {
     focused: bool,
+    since: Option<Instant>,
 }
 
 impl Bar {
@@ -52,7 +60,7 @@ impl Bar {
     /// 主窗口没打开时，也要让人看到为什么没切过去。
     pub fn hint(&mut self, text: &str) {
         (self.preview, self.timer) = (None, None);
-        self.hint = Some((text.to_string(), Instant::now() + Duration::from_millis(2500)));
+        self.hint = Some((text.to_string(), Instant::now() + Duration::from_millis(4000)));
     }
 
     fn wait(&mut self, ctx: &Context, delay: u64, side: Option<String>) {
@@ -63,6 +71,7 @@ impl Bar {
 
     fn quiet(&mut self) {
         (self.pointed, self.timer, self.preview, self.hint) = (None, None, None, None);
+        self.menu = None;
     }
 }
 
@@ -75,6 +84,7 @@ impl App {
     pub fn bar_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.bar.visible.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Title(BAR.into()));
             self.bar.settle();
         }
         if self.bar.visible != Some(self.settings.bar_shown) {
@@ -94,6 +104,16 @@ impl App {
         keep_out_of_the_way(frame);
         #[cfg(not(windows))]
         let _ = frame;
+        #[cfg(target_os = "macos")]
+        {
+            desktop::mac::float_everywhere();
+            // 有小画面时，连它一起看着
+            let bar = ctx.input(|i| i.viewport().outer_rect).unwrap_or(Rect::ZERO);
+            let more = if self.bar.preview.is_some() { PREVIEW + vec2(40.0, 40.0) } else { egui::Vec2::ZERO };
+            let area = bar.expand2(more);
+            let (corner, size) = (area.min.round(), area.size().round());
+            desktop::mac::watch_area(Area::new(corner.x as i32, corner.y as i32, size.x as i32, size.y as i32));
+        }
         let size = self.bar_size();
         if ctx.input(|i| (i.viewport_rect().size() - size).abs().max_elem() > 0.6) {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
@@ -115,8 +135,8 @@ impl App {
             return;
         }
         self.bar.settling -= 1;
-        let (area, size, place) = (self.bar_area(ctx), pixels(ctx), self.settings.place.unwrap_or([0.5, 0.0, 0.0]));
-        let (x, y) = from_ratio(area, (size.0 as i32, size.1 as i32), place[0], place[1]);
+        let (area, size, place) = (self.bar_area(ctx), footprint(ctx), self.settings.place.unwrap_or([0.5, 0.0, 0.0]));
+        let (x, y) = from_ratio(area, size, place[0], place[1]);
         put_at(ctx, x, y);
         ctx.request_repaint_after(Duration::from_millis(30));
     }
@@ -126,19 +146,26 @@ impl App {
             let corner = pos2((n % PER_ROW) as f32 * CELL.x, (n / PER_ROW) as f32 * CELL.y);
             (Rect::from_min_size(corner, CELL), side)
         };
-        self.settings.sides().into_iter().enumerate().map(cell).collect()
+        self.settings.ordered().into_iter().enumerate().map(cell).collect()
     }
 
-    fn draw_bar(&self, ui: &Ui) {
+    fn draw_bar(&mut self, ui: &Ui) {
         let (painter, whole) = (ui.painter(), Rect::from_min_size(Pos2::ZERO, self.bar_size()));
-        painter.rect_filled(ui.max_rect(), 0.0, PAPER);
-        for (cell, side) in self.cells() {
-            let active = side == self.shown();
-            if active {
-                painter.rect_filled(cell, 0.0, INK);
+        painter.rect_filled(ui.max_rect(), 0.0, paper());
+        let cells = self.cells();
+        let letters = |painter: &egui::Painter, colour| {
+            for (cell, side) in &cells {
+                painter.text(cell.center(), Align2::CENTER_CENTER, side, FontId::proportional(10.0), colour);
             }
-            let colour = if active { PAPER } else { INK };
-            painter.text(cell.center(), Align2::CENTER_CENTER, side, FontId::proportional(10.0), colour);
+        };
+        letters(painter, ink());
+        // 深色的一格滑到眼前这台电脑上，它盖住的字母变成浅色
+        if let Some((cell, _)) = cells.iter().find(|(_, side)| side == self.shown()) {
+            let at = self.bar.block.get_or_insert(cell.min.to_vec2());
+            sort::glide(ui.ctx(), at, cell.min.to_vec2());
+            let block = Rect::from_min_size(at.to_pos2(), CELL);
+            painter.rect_filled(block, 0.0, ink());
+            letters(&painter.with_clip_rect(block), paper());
         }
         if self.operating > 0 {
             painter.rect_filled(whole.with_min_y(whole.max.y - 2.0), 0.0, ALERT); // 有人正在操作这台电脑
@@ -152,9 +179,8 @@ impl App {
     fn bar_mouse(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let response = ui.interact(ui.max_rect(), ui.scope_id().with("bar"), Sense::click_and_drag());
-        let (scale, spot, corner) = ctx.input(|i| {
-            (i.pixels_per_point, i.pointer.latest_pos(), i.viewport().outer_rect.map_or(Pos2::ZERO, |r| r.min))
-        });
+        let (scale, spot) = (unit(&ctx), mouse(&ctx));
+        let corner = ctx.input(|i| i.viewport().outer_rect.map_or(Pos2::ZERO, |r| r.min));
         let whole = |p: Pos2| ((p.x * scale).round() as i32, (p.y * scale).round() as i32);
         let corner_at = whole(corner);
         let cursor = || desktop::cursor().unwrap_or_else(|| whole(corner + spot.unwrap_or_default().to_vec2()));
@@ -198,7 +224,7 @@ impl App {
             }
             return;
         }
-        let pointed = self.side_at(spot.filter(|_| response.contains_pointer()));
+        let pointed = self.side_at(spot.filter(|_| cfg!(target_os = "macos") || response.contains_pointer()));
         if pointed == self.bar.pointed || self.bar.menu.is_some() {
             return;
         }
@@ -212,8 +238,7 @@ impl App {
     }
 
     fn bar_dropped(&mut self, ctx: &Context, x: i32, y: i32) {
-        let (width, height) = pixels(ctx);
-        let size = (width as i32, height as i32);
+        let size = footprint(ctx);
         self.settings.bar_at = Some((x, y));
         let areas = desktop::screens();
         let area = containing(&areas, x + size.0 / 2, y + size.1 / 2).unwrap_or_else(|| self.bar_area(ctx));
@@ -242,17 +267,18 @@ impl App {
         }
         self.bar.hint = None;
         let screen = if side == self.settings.this_pc {
-            Err("本机")
+            Err(t("本机"))
         } else {
             let scale = ctx.pixels_per_point();
             self.peek(&side, ((PREVIEW.x * scale) as u32, (PREVIEW.y * scale) as u32)).map(|s| (s, Screen::default()))
         };
-        self.bar.preview = Some(Preview { side, screen });
+        let since = self.bar.preview.as_ref().map_or_else(Instant::now, |p| p.since); // 只是换一台时不用重新弹出
+        self.bar.preview = Some(Preview { side, screen, since });
     }
 
     /// 放在悬浮条下面，下面放不下就放上面，并留在同一台显示器里。
     fn beside_bar(&self, ctx: &Context, size: egui::Vec2) -> (i32, i32) {
-        let (scale, bar) = ctx.input(|i| (i.pixels_per_point, i.viewport().outer_rect.unwrap_or(Rect::ZERO)));
+        let (scale, bar) = (unit(ctx), ctx.input(|i| i.viewport().outer_rect.unwrap_or(Rect::ZERO)));
         let area = self.bar_area(ctx);
         let (bar, size) = (bar * scale, size * scale);
         let below = bar.max.y + GAP * scale;
@@ -267,18 +293,28 @@ impl App {
         if hint.is_none() && self.bar.preview.is_none() {
             return;
         }
-        let size = if hint.is_some() { vec2(280.0, 34.0) } else { PREVIEW };
+        let size = match &hint {
+            // 话有长有短，窗口跟着文字走
+            Some((text, _)) => {
+                let font = FontId::proportional(12.0);
+                let width = ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font, ink()).size().x);
+                vec2((width + 28.0).ceil().min(620.0), 34.0)
+            }
+            None => PREVIEW,
+        };
         let (x, y) = self.beside_bar(ctx, size);
-        let corner = Pos2::new(x as f32, y as f32) / ctx.pixels_per_point();
+        let corner = Pos2::new(x as f32, y as f32) / unit(ctx);
         let builder = floating("ShibaFlip-preview").with_inner_size(size).with_position(corner).with_active(false);
         let protected = self.watching > 0;
         let id = ViewportId::from_hash_of(("preview", hint.is_some()));
         ctx.show_viewport_immediate(id, builder, |ui, _| {
             let ctx = ui.ctx().clone();
-            put_at(&ctx, x, y);
+            let shown = self.bar.preview.as_ref().map_or(1.0, |p| appear(&ctx, p.since));
+            put_at(&ctx, x, y + ((1.0 - shown) * SLIDE * unit(&ctx)) as i32);
             ctx.send_viewport_cmd(ViewportCommand::ContentProtected(protected));
             let area = ui.max_rect();
             ui.painter().rect_filled(area, 0.0, Color32::BLACK);
+            ui.set_opacity(shown);
             let text = |text: &str| {
                 let grey = Color32::from_gray(0xB0);
                 ui.painter().text(area.center(), Align2::CENTER_CENTER, text, FontId::proportional(12.0), grey);
@@ -296,17 +332,18 @@ impl App {
                     match stream.state() {
                         State::Live => drop(screen.draw(ui, area)),
                         State::Connecting => text("…"),
-                        State::Blocked => text(remote::NO_PICTURE),
-                        State::Closed => text("连接不上"),
+                        State::Blocked => text(t(remote::NO_PICTURE)),
+                        State::Closed => text(t("连接不上")),
                     }
                 }
             }
             let side = preview.side.clone();
             let response = ui.interact(area, ui.scope_id().with("preview"), Sense::click());
-            if response.contains_pointer() && self.bar.pointed.is_none() {
+            let inside = if cfg!(target_os = "macos") { mouse(&ctx).is_some() } else { response.contains_pointer() };
+            if inside && self.bar.pointed.is_none() {
                 self.bar.timer = None;
                 self.bar.pointed = Some(String::new()); // 鼠标在小画面上，先别收起
-            } else if !response.contains_pointer() && self.bar.pointed.as_deref() == Some("") {
+            } else if !inside && self.bar.pointed.as_deref() == Some("") {
                 self.bar.pointed = None;
                 self.bar.wait(&ctx, 200, None);
             }
@@ -322,19 +359,35 @@ impl App {
             return;
         }
         let (x, y) = self.beside_bar(ctx, MENU);
-        let corner = Pos2::new(x as f32, y as f32) / ctx.pixels_per_point();
+        let corner = Pos2::new(x as f32, y as f32) / unit(ctx);
         let builder = floating("ShibaFlip-menu").with_inner_size(MENU).with_position(corner);
         let mut close = false;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("menu"), builder, |ui, _| {
             let ctx = ui.ctx().clone();
-            put_at(&ctx, x, y);
+            let since = self.bar.menu.as_mut().map(|m| *m.since.get_or_insert_with(Instant::now));
+            let shown = since.map_or(1.0, |since| appear(&ctx, since));
+            put_at(&ctx, x, y + ((1.0 - shown) * SLIDE * unit(&ctx)) as i32);
+            ui.set_opacity(shown);
+            ui.painter().rect_filled(ui.max_rect(), 0.0, paper());
+            if cfg!(target_os = "macos") && self.bar.menu.as_ref().is_some_and(|m| !m.focused) {
+                ctx.send_viewport_cmd(ViewportCommand::Focus); // 从没有激活的悬浮条里打开时，系统不会自动激活菜单
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // 菜单没拿到焦点时，也要在点别处时收起。点悬浮条由它自己处理
+                let inside = |r: Option<Rect>| r.zip(desktop::cursor()).is_some_and(|(r, (x, y))| r.contains(pos2(x as f32, y as f32)));
+                let bar = ctx.input(|i| i.raw.viewports.get(&ViewportId::ROOT).and_then(|v| v.outer_rect));
+                let menu = Rect::from_min_size(corner, MENU).expand(SLIDE);
+                close |= desktop::mac::pressing() && !inside(Some(menu)) && !inside(bar);
+                ctx.request_repaint_after(Duration::from_millis(40));
+            }
             if let Some(menu) = &mut self.bar.menu {
                 let focused = ctx.input(|i| i.viewport().focused) == Some(true);
                 close |= menu.focused && !focused; // 点了别的地方
                 menu.focused |= focused;
             }
             close |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
-            egui::Frame::new().fill(PAPER).stroke((1.0, SOFT)).inner_margin(6).show(ui, |ui| {
+            egui::Frame::new().fill(paper()).stroke((1.0, soft())).inner_margin(6).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 close |= self.menu_rows(ui);
@@ -354,7 +407,7 @@ impl App {
             let button = egui::Button::new(text).frame_when_inactive(false).min_size(vec2(ui.available_width(), 26.0));
             ui.add(button.right_text("")).clicked()
         };
-        if row(ui, if self.settings.full { "✔ 全屏" } else { "全屏" }) {
+        if row(ui, if self.settings.full { t("✔ 全屏") } else { t("全屏") }) {
             self.set_full(!self.settings.full);
             return true;
         }
@@ -362,7 +415,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding = vec2(3.0, 5.0);
             for height in HEIGHTS {
-                let text = if height == 0 { "自动".to_string() } else { height.to_string() };
+                let text = if height == 0 { t("自动").to_string() } else { height.to_string() };
                 let button = egui::Button::selectable(height == self.settings.height, text).min_size(vec2(39.0, 26.0));
                 if ui.add(button).clicked() {
                     chosen = Some(height);
@@ -374,25 +427,29 @@ impl App {
             self.save();
             return true;
         }
-        if row(ui, "下一个屏幕") {
+        if row(ui, t("下一个屏幕")) {
             if let Some(view) = &self.view {
                 view.next_screen();
             }
             return true;
         }
-        if row(ui, "主窗口") {
+        if row(ui, t("主窗口")) {
             self.show_main(&ctx);
             return true;
         }
-        if row(ui, "设置") {
+        if row(ui, t("连接电脑")) {
+            self.open_guide(&ctx);
+            return true;
+        }
+        if row(ui, t("设置")) {
             self.open_setup(&ctx);
             return true;
         }
-        if row(ui, "隐藏") {
+        if row(ui, t("隐藏")) {
             self.show_bar(false);
             return true;
         }
-        if row(ui, "退出") {
+        if row(ui, t("退出")) {
             self.close_view();
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
             return true;

@@ -62,13 +62,37 @@ impl Desktop for Pretend {
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
+    if words.first().is_some_and(|w| w == "pair") {
+        // 停在配对那一页，显示数字，等对方来连接；配对好以后就上线
+        let (sender, events) = std::sync::mpsc::channel();
+        let sender = std::sync::Mutex::new(sender);
+        let notify: shibaflip::Notify = Arc::new(move |event| drop(sender.lock().unwrap().send(event)));
+        let offer = shibaflip::pair::Offer { name: "书房".into(), side: "A".into(), ..Default::default() };
+        let to = ([127, 0, 0, 1], shibaflip::pair::PORT).into();
+        let pair = shibaflip::pair::Pair::start_at(offer, notify, 0, to).unwrap();
+        println!("digits {}", pair.digits());
+        for event in &events {
+            match event {
+                shibaflip::Event::Paired(Ok(outcome)) => {
+                    println!("paired {} {:?}", outcome.side, outcome.names);
+                    return online(&outcome.code, &outcome.side, None);
+                }
+                _ => println!("digits {}", pair.digits()),
+            }
+        }
+        return;
+    }
     let code = words.first().expect("请写上配对码");
     let real = words.get(1).and_then(|_| shibaflip::desktop::current());
+    online(code, "B", real);
+}
+
+fn online(code: &str, side: &str, real: Option<Arc<dyn Desktop>>) {
     let notify: shibaflip::Notify = Arc::new(|event| println!("{event:?}"));
     let host = Host::start(code, Arc::new(Pretend(real)), notify.clone(), ([127, 0, 0, 1], 0).into()).unwrap();
-    let info = Info { side: "B".into(), port: host.port(), place: None };
+    let info = Info { side: side.into(), port: host.port(), name: "书房".into(), ..Default::default() };
     let _lan = Lan::start_at(code, info, notify, 0, ([127, 0, 0, 1], lan::PORT).into()).unwrap();
-    println!("正在假装成电脑 B，按 Ctrl+C 结束");
+    println!("正在假装成电脑 {side}，按 Ctrl+C 结束");
     loop {
         std::thread::park();
     }

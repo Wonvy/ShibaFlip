@@ -60,6 +60,7 @@ pub struct View {
     captured: bool,
     /// 窗口已经画过几次。先按普通窗口出现在正确的显示器上，再变成全屏。
     drawn: u8,
+    since: Instant,
 }
 
 impl View {
@@ -111,15 +112,17 @@ impl App {
         let (area, drawn) = old.as_ref().map_or((area, 0), |v| (v.area, v.drawn));
         let window = match &old {
             Some(view) => view.asked,
-            None if self.settings.full => (area.width as u32, area.height as u32),
-            None => (area.width as u32 * 2 / 3, area.height as u32 * 2 / 3),
+            None => {
+                let share = if self.settings.full { 1.0 } else { 2.0 / 3.0 } * ctx.pixels_per_point() / unit(ctx);
+                ((area.width as f32 * share) as u32, (area.height as f32 * share) as u32)
+            }
         };
         let asked = if old.is_some() { window } else { wanted(window, self.settings.height) };
         self.capture(None);
         let stream = Stream::start(address, &self.settings.lan_code, "view", asked, 60.0, self.notify.clone());
         let screen = Screen::default();
         let (side, captured) = (side.to_string(), false);
-        self.view = Some(View { side, stream, screen, area, asked, resized: None, captured, drawn });
+        self.view = Some(View { side, stream, screen, area, asked, resized: None, captured, drawn, since: Instant::now() });
         ctx.send_viewport_cmd_to(id(), ViewportCommand::Focus);
     }
 
@@ -136,13 +139,13 @@ impl App {
     }
 
     fn capture(&self, _view: Option<&View>) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.hook.capture(_view.map(|v| v.stream.remote()));
     }
 
     pub fn view_window(&mut self, ctx: &Context) {
         let Some(mut view) = self.view.take() else { return };
-        let (area, scale) = (view.area, ctx.pixels_per_point());
+        let (area, scale) = (view.area, unit(ctx));
         let part = |of: i32, share: f32| of as f32 * share / scale;
         let mut builder = egui::ViewportBuilder::default()
             .with_title(self.settings.name(&view.side))
@@ -164,8 +167,8 @@ impl App {
             view.screen.update(&view.stream, &ctx);
             let place = view.screen.draw(ui, window);
             let text = match view.stream.state() {
-                State::Connecting => "正在连接…",
-                State::Blocked => NO_PICTURE,
+                State::Connecting => t("正在连接…"),
+                State::Blocked => t(NO_PICTURE),
                 State::Live => "",
                 State::Closed => {
                     keep = false;
@@ -173,7 +176,19 @@ impl App {
                 }
             };
             if !text.is_empty() {
-                ui.painter().text(window.center(), Align2::CENTER_CENTER, text, FontId::proportional(15.0), MUTED);
+                ui.painter().text(window.center(), Align2::CENTER_CENTER, text, FontId::proportional(15.0), Color32::from_gray(0x99));
+            }
+            // 刚进来时告诉用户怎么回去
+            let left = 5.0 - view.since.elapsed().as_secs_f32();
+            if left > 0.0 && text.is_empty() {
+                let number = self.settings.ordered().iter().position(|s| *s == self.settings.this_pc).map_or(1, |n| n + 1);
+                let words = tf("回到本机：点悬浮条上的 {}，或按 {}", &[&self.settings.this_pc, &keyboard::label(&number.to_string())]);
+                let strength = left.min(1.0);
+                let words = ui.painter().layout_no_wrap(words, FontId::proportional(14.0), Color32::WHITE.gamma_multiply(strength));
+                let place = Align2::CENTER_BOTTOM.anchor_size(window.center_bottom() - vec2(0.0, 40.0), words.size());
+                ui.painter().rect_filled(place.expand2(vec2(16.0, 10.0)), 10.0, Color32::from_black_alpha((190.0 * strength) as u8));
+                ui.painter().galley(place.min, words, Color32::WHITE);
+                ctx.request_repaint_after(Duration::from_millis(if left > 1.0 { 200 } else { 30 }));
             }
             // 拖动边框时别一直请求
             let size = wanted(pixels(&ctx), self.settings.height);
@@ -202,7 +217,7 @@ impl App {
             }
         });
         if view.stream.state() == State::Closed {
-            let text = format!("{}：远程画面已断开", self.settings.name(&view.side));
+            let text = tf("{}：远程画面已断开", &[&self.settings.name(&view.side)]);
             self.bar.hint(&text);
             self.say(text);
         }

@@ -1,0 +1,77 @@
+name: Build
+
+# 每次推送都在 Windows 和 Mac 上测试、编译；推送 v 开头的标签时，再发布到 Releases
+on:
+  push:
+    branches: [main, "try/**"]
+    tags: ["v*"]
+    paths: ["app/**", ".github/workflows/build.yml"]
+  pull_request:
+    paths: ["app/**", ".github/workflows/build.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: app
+    env:
+      # 把运行库编进程序里，别的电脑不用另外安装
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+        shell: bash
+      - run: cargo test --release --locked
+      - run: cargo test --release --locked --test clipboard -- --ignored
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shibaflip-windows
+          path: app/target/release/shibaflip.exe
+          if-no-files-found: error
+
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 50
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --release --locked --target aarch64-apple-darwin -- --nocapture --test-threads=1
+      - run: cargo test --release --locked --target aarch64-apple-darwin --test clipboard -- --ignored
+      - run: bash mac/bundle.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shibaflip-mac
+          path: app/target/ShibaFlip-mac.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shibaflip-*
+          merge-multiple: true
+      - run: |
+          for file in shibaflip.exe ShibaFlip-mac.zip; do sha256sum "$file" > "$file.sha256"; done
+          gh release create "$GITHUB_REF_NAME" shibaflip.exe ShibaFlip-mac.zip *.sha256 \
+            --verify-tag --prerelease --title "ShibaFlip $GITHUB_REF_NAME" --notes-file app/RELEASE.md
+        env:
+          GH_TOKEN: ${{ github.token }}

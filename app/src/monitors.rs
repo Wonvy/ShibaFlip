@@ -1,4 +1,5 @@
 //! 通过 DDC/CI 读取和切换显示器的输入接口。
+use crate::lang::{t, tf};
 use std::collections::BTreeMap;
 
 pub fn input_name(value: u8) -> String {
@@ -12,7 +13,7 @@ pub fn input_name(value: u8) -> String {
         0x11 => "HDMI 1",
         0x12 => "HDMI 2",
         0x1B => "USB-C",
-        _ => return format!("接口 {value}"),
+        _ => return tf("接口 {}", &[&value]),
     };
     name.to_string()
 }
@@ -68,16 +69,64 @@ pub trait Monitors: Send + Sync {
 #[cfg(windows)]
 pub use ddc::WindowsMonitors as SystemMonitors;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub use tool::ToolMonitors as SystemMonitors;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct SystemMonitors;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Monitors for SystemMonitors {
     fn scan(&self) -> Result<Vec<Monitor>, String> {
-        Err("新版还不支持在这个系统上切换显示器接口".into())
+        Ok(vec![])
     }
     fn apply(&self, targets: &BTreeMap<String, u8>) -> Vec<String> {
         targets.keys().cloned().collect()
+    }
+}
+
+/// Mac 借用 m1ddc 这个小工具（brew install m1ddc），没有安装时就当作没有可切换的显示器。
+#[cfg(any(target_os = "macos", test))]
+mod tool {
+    #[cfg(target_os = "macos")]
+    use super::*;
+
+    /// 每行像这样：[1] DELL U2720Q (37D8832A-2D66-02CA-B9F7-8F30A301B230)
+    pub fn parse_list(text: &str) -> Vec<(String, String)> {
+        let one = |line: &str| {
+            let (name, id) = line.trim().strip_prefix('[')?.split_once(']')?.1.trim().strip_suffix(')')?.rsplit_once('(')?;
+            let good = id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+            good.then(|| (id.to_string(), name.trim().to_string()))
+        };
+        text.lines().filter_map(one).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub struct ToolMonitors;
+
+    #[cfg(target_os = "macos")]
+    fn run(words: &[&str]) -> Option<String> {
+        let tool = ["/opt/homebrew/bin/m1ddc", "/usr/local/bin/m1ddc"].into_iter().find(|p| std::path::Path::new(p).exists())?;
+        let done = std::process::Command::new(tool).args(words).output().ok()?;
+        done.status.success().then(|| String::from_utf8_lossy(&done.stdout).into_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Monitors for ToolMonitors {
+        fn scan(&self) -> Result<Vec<Monitor>, String> {
+            let list = parse_list(&run(&["display", "list"]).unwrap_or_default());
+            let one = |(key, name): (String, String)| {
+                let current = run(&["display", &key, "get", "input"]).and_then(|v| v.trim().parse::<u32>().ok()).map(|v| v as u8);
+                let name = if name.is_empty() { t("显示器").to_string() } else { name };
+                Monitor { key, name, current, inputs: vec![] }
+            };
+            Ok(list.into_iter().map(one).collect())
+        }
+
+        fn apply(&self, targets: &BTreeMap<String, u8>) -> Vec<String> {
+            let failed = targets.iter().filter(|(key, value)| run(&["display", key, "set", "input", &value.to_string()]).is_none());
+            failed.map(|_| t("未连接的显示器").to_string()).collect()
+        }
     }
 }
 
@@ -130,7 +179,7 @@ mod ddc {
                         if found.as_bool() && !id.is_empty() { id } else { format!("{}#{index}", text(&info.szDevice)) };
                     let description = item.szPhysicalMonitorDescription;
                     let name = text(&description);
-                    visit(key, if name.is_empty() { "显示器".into() } else { name }, item.hPhysicalMonitor);
+                    visit(key, if name.is_empty() { t("显示器").into() } else { name }, item.hPhysicalMonitor);
                     let _ = DestroyPhysicalMonitor(item.hPhysicalMonitor);
                 }
             }
@@ -184,7 +233,7 @@ mod ddc {
                     failed.push(name);
                 }
             });
-            failed.extend(waiting.iter().map(|_| "未连接的显示器".to_string()));
+            failed.extend(waiting.iter().map(|_| t("未连接的显示器").to_string()));
             failed
         }
     }
@@ -193,6 +242,13 @@ mod ddc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_from_m1ddc() {
+        let id = "37D8832A-2D66-02CA-B9F7-8F30A301B230";
+        let text = format!("[1] DELL (Work) ({id})\n[2]  ({id})\nerror\n[3] x (short)\n");
+        assert_eq!(tool::parse_list(&text), [(id.into(), "DELL (Work)".into()), (id.into(), String::new())]);
+    }
 
     #[test]
     fn capabilities() {

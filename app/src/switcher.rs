@@ -1,4 +1,5 @@
 //! 切显示器接口和盒子的顺序。
+use crate::lang::{t, tf};
 use crate::settings::Settings;
 use std::collections::BTreeMap;
 
@@ -18,16 +19,16 @@ pub fn flip(settings: &Settings, power: &BTreeMap<String, bool>, hands: &dyn Han
     let name = settings.name(side);
     let on_box = if hands.box_connected() { power.get(side).copied() } else { None };
     if on_box == Some(false) {
-        return format!("{name} 没有通电或没接线");
+        return tf("{} 没有通电或没接线", &[&name]);
     }
     let targets = settings.targets(side);
     // 先通知别人：键鼠或画面切走后，这台电脑可能马上休眠
     let others = if relay { hands.tell_others(side) } else { None };
     if targets.is_empty() && on_box.is_none() {
         return match others {
-            Some(0) => "没有发现其他在线的电脑".into(),
+            Some(0) => t("没有发现其他在线的电脑").into(),
             Some(_) => String::new(),
-            None if relay => "请先在设置里选择显示器接口".into(),
+            None if relay => t("请先在设置里选择显示器接口").into(),
             None => String::new(),
         };
     }
@@ -35,7 +36,7 @@ pub fn flip(settings: &Settings, power: &BTreeMap<String, bool>, hands: &dyn Han
     if on_box.is_some() {
         hands.move_box(side);
     }
-    if failed.is_empty() { String::new() } else { format!("没有切换成功：{}", failed.join("、")) }
+    if failed.is_empty() { String::new() } else { tf("没有切换成功：{}", &[&failed.join(t("、"))]) }
 }
 
 #[cfg(test)]

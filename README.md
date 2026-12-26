@@ -2,7 +2,7 @@
 
 在多台电脑之间快速切换屏幕、键盘和鼠标。免费、开源，**没有硬件也能用**。
 
-> 早期版本。软件只在一台 Windows 电脑上运行过，还没有在两台真实电脑之间试过，Mac 和 Linux 也没有实测；硬件是设计稿，还没有打样。
+> 早期版本。Windows 版和 Mac 版都通过了自动测试，但还没有在两台真实电脑之间试过；硬件是设计稿，还没有打样。
 
 ## 能做什么
 
@@ -10,42 +10,45 @@
 - **切显示器接口**：一键让显示器换到另一台电脑，不影响画质
 - **悬浮条**：很小的一条，点一下切换，停在上面看那台电脑的实时画面
 - **快捷键**：`Ctrl+Alt+1` 到 `9`
+- **六位数字配对**：两台电脑都打开软件，输入对方屏幕上的数字就连上
+- **中英文、浅色深色、在线更新**
 - **可选的盒子**：让键盘鼠标直接跟着切换，每块接 3 台电脑，拼两块接 6 台
 
 | | Windows | Mac | Linux |
 |---|---|---|---|
-| 看和操作别的电脑 | ✓ | 未实测 | 未实测 |
-| 被别的电脑操作 | ✓ | 未实测 | 不支持 |
-| 切显示器接口 | 未实测 | 未实测，限 Apple 芯片 | 未实测 |
+| 看和操作别的电脑 | ✓ | ✓ | 只有旧版，未实测 |
+| 被别的电脑操作 | ✓ | ✓ 要给权限 | 不支持 |
+| 切显示器接口 | 未实测 | 未实测，限 Apple 芯片 | 只有旧版，未实测 |
 
 ## 开始使用
 
-软件正在用 Rust 重写。**新版目前只支持 Windows**，Mac 和 Linux 先用旧版。两个版本之间不能互相远程，几台电脑要用同一个版本。
+到 [Releases](https://github.com/Wonvy/ShibaFlip/releases) 下载，**每台电脑都要装，并且用同一个版本**：
 
-### 新版（Windows）
+- **Windows**：下载 `shibaflip.exe`，双击就能用。防火墙询问时，允许"专用网络"。没有数字签名，可能提示"未知发布者"。
+- **Mac**（macOS 13 或更新）：下载 `ShibaFlip-mac.zip`，解压后拖进"应用程序"。第一次会被拦下，到"系统设置 → 隐私与安全性"点"仍要打开"。
 
-到 [Releases](https://github.com/Wonvy/ShibaFlip/releases) 下载 `shibaflip.exe`，双击就能用，不需要安装别的。
+### 连接两台电脑
 
-程序没有数字签名，Windows 可能提示"未知发布者"。防火墙询问时，只允许"专用网络"。
+1. 两台都打开 ShibaFlip，跟着引导走到第二页。
+2. 在任意一台上，点一下找到的另一台电脑。
+3. 输入另一台屏幕上的六位数字。完成。
 
-想自己编译：安装 [Rust](https://www.rust-lang.org/tools/install)，在 `app` 文件夹里运行 `cargo build --release`，结果在 `app/target/release/shibaflip.exe`。
+**配对过的电脑可以互相操作，只和自己的电脑配对。**
+
+以后要再连一台，点主窗口的"连接电脑"。完整步骤（包括 Mac 权限、制作盒子）见 [新手指南](新手指南.md)。
+
+### 自己编译
+
+安装 [Rust](https://www.rust-lang.org/tools/install)，在 `app` 文件夹里运行 `cargo build --release`。Mac 上运行 `bash app/mac/bundle.sh` 可以生成 `ShibaFlip-mac.zip`。
 
 ### 旧版（Python）
 
-需要 Python 3.13 或更新版本。Mac 和 Linux 把 `python` 换成 `python3`。
+给 Linux 留着，不再加新功能，也不能和新版互相连接。需要 Python 3.13 或更新版本。
 
 ```
-python -m pip install pillow
-python software/shibaflip.pyw
+python3 -m pip install pillow
+python3 software/shibaflip.pyw
 ```
-
-### 设置
-
-在设置里给每台电脑选不同的代号，在一台上生成配对码，抄到其他电脑。想被远程的电脑，再勾选"允许配对的电脑看到并操作本机"。
-
-**有配对码的人就能操作你的电脑，不要公开它。**
-
-完整步骤（包括 Mac 权限、制作盒子）见 [新手指南](新手指南.md)。
 
 ## 目录
 
