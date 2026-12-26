@@ -80,7 +80,6 @@ pub fn float_everywhere() {
             if window.level() < 101 {
                 window.setLevel(101); // NSPopUpMenuWindowLevel：浮于全屏远程窗口与菜单栏之上
                 window.setHidesOnDeactivate(false);
-                window.setHasShadow(false);
             }
         }
     }

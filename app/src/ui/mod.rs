@@ -705,10 +705,6 @@ impl eframe::App for App {
         self.guide_window(&ctx);
         self.update_window(&ctx);
     }
-
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
-    }
 }
 
 fn style(ctx: &Context) {

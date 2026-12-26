@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 
 const BAR: &str = "ShibaFlip-bar";
 const PER_ROW: usize = 12;
-const CELL: egui::Vec2 = vec2(20.0, 16.0);
-/// 悬浮条四周留出的透明边距，让悬停的卡片可以从中心平滑放大弹出而不被裁切。
-const PAD: f32 = 6.0;
+const CELL: egui::Vec2 = vec2(24.0, 20.0);
 const PREVIEW: egui::Vec2 = vec2(320.0, 180.0);
 const MENU: egui::Vec2 = vec2(210.0, 248.0);
 const GAP: f32 = 4.0;
@@ -19,8 +17,8 @@ const GAP: f32 = 4.0;
 const SLIDE: f32 = 8.0;
 
 pub fn builder() -> egui::ViewportBuilder {
-    // Mac 用第一个标题当软件的名字，所以稍后再改成悬浮条自己的；透明背景用于中心放大悬停动效
-    floating(if cfg!(target_os = "macos") { "ShibaFlip" } else { BAR }).with_active(false).with_transparent(true)
+    // Mac 用第一个标题当软件的名字，所以稍后再改成悬浮条自己的；不留透明外框，避免 Windows DWM 画出底框或红块
+    floating(if cfg!(target_os = "macos") { "ShibaFlip" } else { BAR }).with_active(false)
 }
 
 struct Preview {
@@ -82,17 +80,9 @@ impl Bar {
 }
 
 impl App {
-    fn pill_size(&self) -> egui::Vec2 {
+    fn bar_size(&self) -> egui::Vec2 {
         let count = self.settings.ordered().len().max(1);
         vec2(count.min(PER_ROW) as f32 * CELL.x, count.div_ceil(PER_ROW) as f32 * CELL.y)
-    }
-
-    fn pill_rect(&self) -> Rect {
-        Rect::from_min_size(pos2(PAD, PAD), self.pill_size())
-    }
-
-    fn bar_size(&self) -> egui::Vec2 {
-        self.pill_size() + vec2(PAD * 2.0, PAD * 2.0)
     }
 
     pub fn bar_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
@@ -157,17 +147,15 @@ impl App {
 
     fn cells(&self) -> Vec<(Rect, String)> {
         let cell = |(n, side)| {
-            let corner = pos2(PAD + (n % PER_ROW) as f32 * CELL.x, PAD + (n / PER_ROW) as f32 * CELL.y);
+            let corner = pos2((n % PER_ROW) as f32 * CELL.x, (n / PER_ROW) as f32 * CELL.y);
             (Rect::from_min_size(corner, CELL), side)
         };
         self.settings.ordered().into_iter().enumerate().map(cell).collect()
     }
 
     fn draw_bar(&mut self, ui: &Ui) {
-        let (painter, whole) = (ui.painter(), self.pill_rect());
-        // 悬浮条底座阴影 + 圆角背景 + 细描边
-        painter.rect_filled(whole.expand(1.0).translate(vec2(0.0, 1.0)), 4.5, Color32::from_black_alpha(26));
-        painter.rect_filled(whole, 4.0, paper());
+        let (painter, whole) = (ui.painter(), ui.max_rect());
+        painter.rect_filled(whole, 0.0, paper());
         let cells = self.cells();
         let hovered = if self.bar.held.is_some() || self.bar.menu.is_some() {
             None
@@ -182,46 +170,44 @@ impl App {
                     .and_then(|_| self.bar.preview.as_ref().map(|p| p.side.clone()))
             })
         };
-        let letters = |painter: &egui::Painter, colour| {
-            for (cell, side) in &cells {
-                painter.text(cell.center(), Align2::CENTER_CENTER, side, FontId::proportional(10.0), colour);
-            }
-        };
-        letters(painter, ink());
-        // 深色的一格滑到眼前这台电脑上，它盖住的字母变成浅色
-        if let Some((cell, _)) = cells.iter().find(|(_, side)| side == self.shown()) {
-            let at = self.bar.block.get_or_insert(cell.min.to_vec2());
-            sort::glide(ui.ctx(), at, cell.min.to_vec2());
-            let block = Rect::from_min_size(at.to_pos2(), CELL);
-            let clipped = painter.with_clip_rect(whole);
-            clipped.rect_filled(block, 3.0, ink());
-            letters(&painter.with_clip_rect(block.intersect(whole)), paper());
-        }
-        painter.rect_stroke(whole, 4.0, (1.0, shade(0xD2, 0x3C)), egui::StrokeKind::Outside);
-        // 悬停卡片从中心向外平滑放大弹出，盖在相邻格上方，视觉焦点清晰
+        // 悬停非当前格时，从中心平滑展开柔和底色卡片
         for (cell, side) in &cells {
-            let lit = ui
-                .ctx()
-                .animate_bool_with_time(egui::Id::unique(("bar-hover", side)), hovered.as_deref() == Some(side.as_str()), 0.14);
-            if lit <= 0.01 {
+            if side == self.shown() {
                 continue;
             }
-            let scale = 1.0 + 0.34 * lit;
-            let popped = Rect::from_center_size(cell.center(), cell.size() * scale);
-            let active = side == self.shown();
-            let radius = 4.0 * lit;
-            painter.rect_filled(
-                popped.expand(1.0).translate(vec2(0.0, 1.5 * lit)),
-                radius + 1.0,
-                Color32::from_black_alpha((44.0 * lit) as u8),
-            );
-            let fill = if active { ink() } else { paper().lerp_to_gamma(shade(0xE8, 0x3A), lit) };
-            let text_col = if active { paper() } else { ink() };
-            painter.rect_filled(popped, radius, fill);
-            if !active {
-                painter.rect_stroke(popped, radius, (1.0, shade(0xB8, 0x58).gamma_multiply(lit)), egui::StrokeKind::Inside);
+            let lit = ui
+                .ctx()
+                .animate_bool_with_time(egui::Id::unique(("bar-hover", side)), hovered.as_deref() == Some(side.as_str()), 0.13);
+            if lit > 0.01 {
+                let inner = Rect::from_center_size(cell.center(), (cell.size() - vec2(4.0, 4.0)) * (0.72 + 0.28 * lit));
+                painter.rect_filled(inner, 4.0, shade(0xE6, 0x36).gamma_multiply(lit));
             }
-            painter.text(popped.center(), Align2::CENTER_CENTER, side, FontId::proportional(10.0 * (1.0 + 0.25 * lit)), text_col);
+        }
+        // 深色/高对比滑块滑到眼前这台电脑上
+        let shown = self.shown().to_string();
+        if let Some((cell, _)) = cells.iter().find(|(_, side)| *side == shown) {
+            let at = *self.bar.block.get_or_insert(cell.min.to_vec2());
+            let mut next = at;
+            sort::glide(ui.ctx(), &mut next, cell.min.to_vec2());
+            self.bar.block = Some(next);
+            let active_lit = ui.ctx().animate_bool_with_time(
+                egui::Id::unique(("bar-active-hover", &shown)),
+                hovered.as_deref() == Some(shown.as_str()),
+                0.13,
+            );
+            let shrink = 2.0 - 1.2 * active_lit;
+            let block = Rect::from_min_size(next.to_pos2(), CELL).shrink(shrink);
+            painter.rect_filled(block, 4.0, ink());
+        }
+        // 字母绘制：悬停时从中心平滑放大字号
+        for (cell, side) in &cells {
+            let active = side == self.shown();
+            let lit = ui
+                .ctx()
+                .animate_bool_with_time(egui::Id::unique(("bar-text", side)), hovered.as_deref() == Some(side.as_str()), 0.13);
+            let font_size = 10.5 + 2.0 * lit;
+            let col = if active { paper() } else { ink() };
+            painter.text(cell.center(), Align2::CENTER_CENTER, side, FontId::proportional(font_size), col);
         }
     }
 
@@ -399,7 +385,7 @@ impl App {
         let (scale, bar) = (unit(ctx), ctx.input(|i| i.viewport().outer_rect.unwrap_or(Rect::ZERO)));
         let area = self.bar_area(ctx);
         // 去掉四周透明边距，让小画面和菜单紧贴悬浮条实体
-        let bar = bar.shrink(PAD) * scale;
+        let bar = bar * scale;
         let size = size * scale;
         let below = bar.max.y + GAP * scale;
         let fits = below + size.y <= (area.y + area.height) as f32;
@@ -606,12 +592,15 @@ impl App {
     }
 }
 
-/// 转为真正的无边框透明悬浮窗：彻底去掉 Win32 标题栏、系统关闭按钮（避免右上角红块透出）和 1px 顶边线，不抢焦点、不进任务栏。
+/// 极简无边框圆角悬浮条：剥离 Win32 标题栏/系统按钮/外框，用 Windows 11 原生小圆角裁切，不抢焦点、不进任务栏。
 #[cfg(windows)]
 fn keep_out_of_the_way(frame: &eframe::Frame) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
+        DwmSetWindowAttribute,
+    };
     use windows::Win32::UI::WindowsAndMessaging::*;
     let Ok(handle) = frame.window_handle() else { return };
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
@@ -625,6 +614,8 @@ fn keep_out_of_the_way(frame: &eframe::Frame) {
         if style != want_style || ex != want_ex {
             SetWindowLongPtrW(window, GWL_STYLE, want_style);
             SetWindowLongPtrW(window, GWL_EXSTYLE, want_ex);
+            let round = DWMWCP_ROUNDSMALL;
+            let _ = DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), size_of::<u32>() as u32);
             let none = DWMWA_COLOR_NONE;
             let _ = DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, (&raw const none).cast(), size_of::<u32>() as u32);
             let _ = SetWindowPos(
