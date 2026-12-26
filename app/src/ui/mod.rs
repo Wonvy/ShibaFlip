@@ -558,7 +558,7 @@ impl App {
     /// 设置窗口开着时，也显示在那里。
     fn note(&mut self, text: String) {
         if let Some(draft) = &mut self.draft {
-            draft.hint = text.clone();
+            draft.set_note(text.clone());
         }
         self.say(text);
     }

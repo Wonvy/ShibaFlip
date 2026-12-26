@@ -46,6 +46,9 @@ pub struct Bar {
     block: Option<egui::Vec2>,
     /// 拖着文件悬停在悬浮条某一格上时的计时，满 300ms 自动切到对方画面以便无缝落点。
     file_drag: Option<(String, Instant)>,
+    /// 滚轮切换累计量（适配触控板平滑滚动）与防连跳冷却。
+    wheel_acc: f32,
+    wheel_at: Option<Instant>,
     preview_protected: Option<bool>,
     menu_protected: Option<bool>,
 }
@@ -382,6 +385,46 @@ impl App {
             }
             return;
         }
+        // 悬停滚轮切换：鼠标停在悬浮条上滚动滚轮，在在线电脑间平滑循环切换（自动跳过离线节点）
+        if (spot.is_some() || response.contains_pointer()) && self.bar.menu.is_none() {
+            let mut step: i32 = 0;
+            ctx.input(|i| {
+                for event in &i.events {
+                    let egui::Event::MouseWheel { unit, delta, source, .. } = event else { continue };
+                    if *source == egui::MouseWheelSource::Momentum {
+                        continue;
+                    }
+                    let raw = if delta.y.abs() >= delta.x.abs() { -delta.y } else { -delta.x };
+                    if raw.abs() < 1e-4 {
+                        continue;
+                    }
+                    match unit {
+                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                            step = if raw > 0.0 { 1 } else { -1 };
+                            self.bar.wheel_acc = 0.0;
+                        }
+                        egui::MouseWheelUnit::Point => {
+                            if self.bar.wheel_acc != 0.0 && self.bar.wheel_acc.signum() != raw.signum() {
+                                self.bar.wheel_acc = 0.0;
+                            }
+                            self.bar.wheel_acc += raw;
+                            if self.bar.wheel_acc.abs() >= 28.0 {
+                                step = if self.bar.wheel_acc > 0.0 { 1 } else { -1 };
+                                self.bar.wheel_acc = 0.0;
+                            }
+                        }
+                    }
+                }
+            });
+            if step != 0 {
+                let cooling = self.bar.wheel_at.is_some_and(|t| t.elapsed() < Duration::from_millis(160));
+                if !cooling {
+                    self.bar.wheel_at = Some(Instant::now());
+                    self.wheel_switch(step, &ctx);
+                    return;
+                }
+            }
+        }
         let pointed = self.side_at(spot.filter(|_| cfg!(target_os = "macos") || response.contains_pointer()));
         if pointed == self.bar.pointed || self.bar.menu.is_some() {
             return;
@@ -393,6 +436,17 @@ impl App {
             // 稍等一下再收起，让鼠标来得及移到小画面上
             None => self.bar.wait(&ctx, 200, None),
         }
+    }
+
+    fn wheel_switch(&mut self, step: i32, ctx: &Context) {
+        let shown = self.shown();
+        let ordered = self.settings.ordered();
+        let Some(target) = next_in_ring(&ordered, &shown, |s| self.is_side_online(s), step) else {
+            return;
+        };
+        log::info("ui", format!("bar wheel switch: {shown} -> {target} (step={step})"));
+        self.bar.quiet();
+        self.go(&target, ctx);
     }
 
     fn bar_dropped(&mut self, ctx: &Context, x: i32, y: i32) {
@@ -736,5 +790,36 @@ fn keep_out_of_the_way(frame: &eframe::Frame) {
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+    }
+}
+
+/// 在线电脑环形滚轮切换：自动跳过离线节点，首尾循环。
+fn next_in_ring(ordered: &[String], shown: &str, online: impl Fn(&str) -> bool, step: i32) -> Option<String> {
+    if step == 0 {
+        return None;
+    }
+    let ring: Vec<&String> = ordered.iter().filter(|s| s.as_str() == shown || online(s)).collect();
+    if ring.len() <= 1 {
+        return None;
+    }
+    let cur = ring.iter().position(|s| s.as_str() == shown).unwrap_or(0);
+    let next = (cur as isize + step as isize).rem_euclid(ring.len() as isize) as usize;
+    let target = ring[next];
+    (target != shown).then(|| target.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_in_ring;
+
+    #[test]
+    fn wheel_cycles_online_computers_and_skips_offline() {
+        let sides: Vec<String> = ["A", "B", "C", "D"].iter().map(|s| s.to_string()).collect();
+        let online = |s: &str| s != "C";
+        assert_eq!(next_in_ring(&sides, "B", online, 1).as_deref(), Some("D"));
+        assert_eq!(next_in_ring(&sides, "D", online, 1).as_deref(), Some("A"));
+        assert_eq!(next_in_ring(&sides, "A", online, -1).as_deref(), Some("D"));
+        assert_eq!(next_in_ring(&sides, "D", online, -1).as_deref(), Some("B"));
+        assert_eq!(next_in_ring(&sides, "B", |s| s == "B", 1), None);
     }
 }
