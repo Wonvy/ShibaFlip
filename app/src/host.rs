@@ -132,7 +132,10 @@ impl Session {
                 if announced != Some((screen, areas.len())) {
                     announced = Some((screen, areas.len()));
                     log::info("host", format!("streaming display {}/{} ({:?})", screen + 1, areas.len(), areas.get(screen)));
-                    self.outlet.send(b'J', json!({"screen": screen, "screens": areas.len()}).to_string().as_bytes());
+                    self.outlet.send(
+                        b'J',
+                        json!({"screen": screen, "screens": areas.len(), "os": std::env::consts::OS}).to_string().as_bytes(),
+                    );
                 }
                 let message = image.and_then(|image| compressor.next(image.shrink(wanted.size), whole))
                     .or_else(|| if whole { None } else { compressor.refine() });

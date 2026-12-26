@@ -14,7 +14,13 @@ pub const VERSION: &str = match option_env!("SHIBAFLIP_VERSION") {
 };
 pub const PAGE: &str = "https://github.com/Wonvy/ShibaFlip/releases";
 const LIST: &str = "https://api.github.com/repos/Wonvy/ShibaFlip/releases?per_page=20";
-const FILE: &str = if cfg!(target_os = "macos") { "ShibaFlip-mac.zip" } else { "shibaflip.exe" };
+const FILE: &str = if cfg!(target_os = "macos") {
+    "ShibaFlip-mac.zip"
+} else if cfg!(target_os = "linux") {
+    "shibaflip-linux-x86_64"
+} else {
+    "shibaflip.exe"
+};
 const LARGEST: u64 = 200 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -119,7 +125,14 @@ fn replace(target: &Path, data: &[u8]) -> std::io::Result<()> {
     let ready = if cfg!(target_os = "macos") && target.extension().is_some_and(|e| e == "app") {
         unpack(&new, data)
     } else {
-        fs::write(&new, data).map(|_| new.clone())
+        fs::write(&new, data).and_then(|_| {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&new, fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(new.clone())
+        })
     };
     let moved = ready.and_then(|ready| {
         fs::rename(target, &old)?;

@@ -53,6 +53,10 @@ pub struct Settings {
     pub full: bool,
     /// 观看远程时同步播放对方的声音。
     pub audio: bool,
+    /// 指定默认使用窗口模式打开的电脑代号（如分辨率较低的 Linux/NAS 虚拟机）。
+    pub windowed: BTreeSet<String>,
+    /// 明确固定为全屏模式打开的电脑代号（覆盖 Linux 默认窗口行为）。
+    pub full_sides: BTreeSet<String>,
     /// 本机上电脑和显示器排列的顺序。没有列出的排在后面。
     pub order: Vec<String>,
     pub monitor_order: Vec<String>,
@@ -105,6 +109,8 @@ impl Default for Settings {
             height: 0,
             full: true,
             audio: true,
+            windowed: BTreeSet::new(),
+            full_sides: BTreeSet::new(),
             order: vec![],
             monitor_order: vec![],
             theme: Theme::Auto,
@@ -160,7 +166,19 @@ impl Settings {
         found.remote = value["remote"].as_bool() == Some(true);
         found.full = value["view"]["full"].as_bool() != Some(false);
         found.audio = value["view"]["audio"].as_bool() != Some(false);
-        let words = |v: &Value| v.as_array().into_iter().flatten().filter_map(|s| Some(s.as_str()?.to_string())).collect();
+        let words = |v: &Value| -> Vec<String> {
+            v.as_array().into_iter().flatten().filter_map(|s| Some(s.as_str()?.to_string())).collect()
+        };
+        for side in words(&value["view"]["windowed"]) {
+            if is_side(&side) {
+                found.windowed.insert(side);
+            }
+        }
+        for side in words(&value["view"]["full_sides"]) {
+            if is_side(&side) {
+                found.full_sides.insert(side);
+            }
+        }
         (found.order, found.monitor_order) = (words(&value["order"]), words(&value["monitor_order"]));
         found.theme = match value["theme"].as_str() {
             Some("light") => Theme::Light,
@@ -202,7 +220,7 @@ impl Settings {
             "this_pc": self.this_pc, "count": self.count, "names": self.names, "lan_code": self.lan_code,
             "inputs": self.inputs, "place": self.place, "remote": self.remote,
             "toolbar": {"show": self.bar_shown, "x": self.bar_at.map(|p| p.0), "y": self.bar_at.map(|p| p.1)},
-            "view": {"height": self.height, "full": self.full, "audio": self.audio},
+            "view": {"height": self.height, "full": self.full, "audio": self.audio, "windowed": self.windowed, "full_sides": self.full_sides},
             "known": self.known, "guided": self.guided, "order": self.order, "monitor_order": self.monitor_order, "language": self.language,
             "theme": match self.theme { Theme::Auto => "auto", Theme::Light => "light", Theme::Dark => "dark" },
             "update": {"auto": self.auto_update, "skip": self.skip},
@@ -235,6 +253,30 @@ impl Settings {
         added
     }
 
+    /// 判断指定电脑打开远程画面时是否使用全屏（标记为窗口模式或 Linux 主机默认走窗口模式）。
+    pub fn prefers_full(&self, side: &str, peer_is_linux: bool) -> bool {
+        if self.windowed.contains(side) {
+            false
+        } else if self.full_sides.contains(side) {
+            true
+        } else if peer_is_linux {
+            false
+        } else {
+            self.full
+        }
+    }
+
+    /// 显式设置某台电脑使用窗口模式还是全屏模式。
+    pub fn set_windowed(&mut self, side: &str, windowed: bool) {
+        if windowed {
+            self.windowed.insert(side.to_string());
+            self.full_sides.remove(side);
+        } else {
+            self.windowed.remove(side);
+            self.full_sides.insert(side.to_string());
+        }
+    }
+
     /// 删除指定电脑（不能删除本机）：清理名称、远程地址、显示器配置，并在需要时收缩末尾数量。
     pub fn remove_side(&mut self, side: &str) -> bool {
         if side == self.this_pc || !self.sides().iter().any(|s| s == side) {
@@ -242,6 +284,8 @@ impl Settings {
         }
         self.names.remove(side);
         self.endpoints.remove(side);
+        self.windowed.remove(side);
+        self.full_sides.remove(side);
         self.order.retain(|s| s != side);
         for sides in self.inputs.values_mut() {
             sides.remove(side);
@@ -384,5 +428,12 @@ mod tests {
         assert_eq!(s.count, 1);
         assert_eq!(s.add_side(), "B");
         assert_eq!(s.sides(), vec!["A", "B"]);
+        // Linux 主机默认走窗口模式，手动切全屏后覆盖默认行为
+        assert!(s.prefers_full("B", false));
+        assert!(!s.prefers_full("B", true));
+        s.set_windowed("B", true);
+        assert!(!s.prefers_full("B", false));
+        s.set_windowed("B", false);
+        assert!(s.prefers_full("B", true));
     }
 }

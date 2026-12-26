@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 const KEEP: &str = "不切换";
 const HEAD: f32 = 24.0;
 const ROW: f32 = 34.0;
-/// 本机、名称、可选公网远程地址与行尾删除按钮四列的宽度。
-const FIXED: f32 = 442.0;
+/// 本机、名称、可选公网远程地址、窗口模式与行尾删除按钮五列的宽度。
+const FIXED: f32 = 486.0;
 const COLUMN: f32 = 168.0;
 
 fn id() -> ViewportId {
@@ -331,6 +331,7 @@ impl App {
             title(ui, cell(0.0, 0, 52.0), t("本机"));
             title(ui, cell(56.0, 0, 134.0), t("名称"));
             title(ui, cell(196.0, 0, 208.0), t("远程地址"));
+            title(ui, cell(408.0, 0, 42.0), t("窗口"));
             let mut to_remove: Option<String> = None;
             for (n, side) in sides.iter().enumerate() {
                 put(ui, cell(0.0, n + 1, 52.0), &mut |ui| drop(ui.radio_value(&mut draft.values.this_pc, side.clone(), side)));
@@ -353,7 +354,13 @@ impl App {
                     put(ui, cell(196.0, n + 1, 208.0), &mut |ui| {
                         drop(ui.add_sized([200.0, 24.0], egui::TextEdit::singleline(ep).hint_text(ep_hint)));
                     });
-                    put(ui, cell(406.0, n + 1, 30.0), &mut |ui| {
+                    let mut win_mode = draft.values.windowed.contains(side);
+                    put(ui, cell(414.0, n + 1, 32.0), &mut |ui| {
+                        if ui.checkbox(&mut win_mode, "").on_hover_text(t("窗口模式")).changed() {
+                            draft.values.set_windowed(side, win_mode);
+                        }
+                    });
+                    put(ui, cell(450.0, n + 1, 30.0), &mut |ui| {
                         let btn = egui::Button::new(RichText::new("×").color(muted())).frame_when_inactive(false).min_size(vec2(24.0, 24.0));
                         if ui.add(btn).on_hover_text(t("删除")).clicked() {
                             to_remove = Some(side.clone());
@@ -494,6 +501,8 @@ impl App {
         (self.settings.lan_code, self.settings.remote) = (new.lan_code, new.remote);
         self.settings.hidden = new.hidden;
         self.settings.hidden.remove(&self.settings.this_pc);
+        self.settings.windowed = new.windowed;
+        self.settings.full_sides = new.full_sides;
         self.settings.relay = new.relay.trim().to_string();
         self.settings.tunnel = new.tunnel;
         self.settings.endpoints = new

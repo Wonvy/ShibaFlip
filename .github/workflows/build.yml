@@ -57,9 +57,32 @@ jobs:
           path: app/target/ShibaFlip-mac.zip
           if-no-files-found: error
 
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libgtk-3-dev
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: cp target/release/shibaflip target/shibaflip-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shibaflip-linux
+          path: app/target/shibaflip-linux-x86_64
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, mac]
+    needs: [windows, mac, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -70,8 +93,8 @@ jobs:
           pattern: shibaflip-*
           merge-multiple: true
       - run: |
-          for file in shibaflip.exe ShibaFlip-mac.zip; do sha256sum "$file" > "$file.sha256"; done
-          gh release create "$GITHUB_REF_NAME" shibaflip.exe ShibaFlip-mac.zip *.sha256 \
+          for file in shibaflip.exe ShibaFlip-mac.zip shibaflip-linux-x86_64; do sha256sum "$file" > "$file.sha256"; done
+          gh release create "$GITHUB_REF_NAME" shibaflip.exe ShibaFlip-mac.zip shibaflip-linux-x86_64 *.sha256 \
             --verify-tag --latest --title "ShibaFlip $GITHUB_REF_NAME" --notes-file app/RELEASE.md
         env:
           GH_TOKEN: ${{ github.token }}

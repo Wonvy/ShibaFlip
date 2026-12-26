@@ -17,7 +17,7 @@ Free, open-source, end-to-end encrypted — **works with or without hardware.**
 </div>
 
 > [!NOTE]
-> **Active Development (v0.6.0):** Install the **same version** on all paired computers. Same-LAN devices automatically use zero-latency local connections; cross-internet remote access works via the self-hostable Cloudflare Workers relay ([`relay/`](relay/)) or built-in `cloudflared` tunnel support.
+> **Active Development (v0.7.0):** Install the **same version** on all paired computers. Supports **Windows**, **macOS**, and **Linux (x86_64 X11/Xorg + headless `--host` mode)** with LAN-first fast switching, per-computer windowed mode, Cloudflare Workers relay ([`relay/`](relay/)), and built-in `cloudflared` tunnel support.
 
 ---
 
@@ -75,12 +75,12 @@ Free, open-source, end-to-end encrypted — **works with or without hardware.**
 
 ## Platform Support
 
-| Capability | Windows (Rust App) | macOS (Rust App, 13+) | Linux (Legacy Python) |
+| Capability | Windows (Rust App) | macOS (Rust App, 13+) | Linux (Rust App, X11/Xorg) |
 | :--- | :---: | :---: | :---: |
-| View & control remote PCs | ✓ | ✓ | Untested |
-| Be viewed & controlled remotely | ✓ | ✓ *(requires permissions)* | Not supported |
-| DDC/CI monitor input switching | Untested | Untested *(Apple Silicon via `m1ddc`)* | Untested *(via `ddcutil`)* |
-| 6-digit pairing, themes & auto-update | ✓ | ✓ | — |
+| View & control remote PCs | ✓ | ✓ | ✓ *(GUI)* |
+| Be viewed & controlled remotely | ✓ | ✓ *(requires permissions)* | ✓ *(X11/Xorg + `--host` daemon)* |
+| DDC/CI monitor input switching | Untested | Untested *(Apple Silicon via `m1ddc`)* | Legacy Python *(via `ddcutil`)* |
+| 6-digit pairing, themes, windowed mode & relay | ✓ | ✓ | ✓ |
 | Optional ShibaFlip hardware box | Untested | Untested | Untested |
 
 ---
@@ -96,11 +96,11 @@ Download from [**GitHub Releases**](https://github.com/Wonvy/ShibaFlip/releases/
   - On first launch (unsigned app): open **System Settings → Privacy & Security** and click **Open Anyway**.
   - Allow **Local Network** access when prompted so computers can discover each other.
   - To let other computers control your Mac, enable **Screen Recording** and **Accessibility** for ShibaFlip, then reopen the app.
-- **Linux (Legacy Python App)**: Maintained for Linux only (cannot connect to the Rust app). Requires **Python 3.13+**:
+- **Linux (x86_64, X11/Xorg — ideal for Proxmox / NAS VMs)**: Download [**`shibaflip-linux-x86_64`**](https://github.com/Wonvy/ShibaFlip/releases/latest/download/shibaflip-linux-x86_64), make it executable (`chmod +x shibaflip-linux-x86_64`), and either launch the full GUI or run headless in the background with your pairing code (log into **GNOME on Xorg** / X11 session):
   ```bash
-  python3 -m pip install pillow
-  python3 software/shibaflip.pyw
+  DISPLAY=:0 ./shibaflip-linux-x86_64 --host --code "<YOUR_PAIR_CODE>" --side C --name Debian
   ```
+  Remote connections to Linux machines automatically open in **Windowed mode** (toggle fullscreen anytime with `Ctrl+Alt+Enter` or per-PC in Settings / card right-click menu).
 
 ### 2. Pair Two Computers (30 Seconds)
 

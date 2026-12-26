@@ -73,6 +73,8 @@ pub struct View {
     pub side: String,
     pub peer_ip: Option<IpAddr>,
     via_wan: bool,
+    full: bool,
+    applied_os: bool,
     stream: Stream,
     screen: Screen,
     area: Area,
@@ -143,10 +145,11 @@ impl App {
         // 窗口不关，只换画面，所以切换很快
         let old = self.view.take();
         let (area, drawn, protected) = old.as_ref().map_or((area, 0, false), |v| (v.area, v.drawn, v.protected));
+        let full = self.settings.prefers_full(side, false);
         let window = match &old {
             Some(view) => view.asked,
             None => {
-                let share = if self.settings.full { 1.0 } else { 2.0 / 3.0 } * ctx.pixels_per_point() / unit(ctx);
+                let share = if full { 1.0 } else { 2.0 / 3.0 } * ctx.pixels_per_point() / unit(ctx);
                 ((area.width as f32 * share) as u32, (area.height as f32 * share) as u32)
             }
         };
@@ -169,6 +172,8 @@ impl App {
             side,
             peer_ip,
             via_wan,
+            full,
+            applied_os: false,
             stream,
             screen,
             area,
@@ -225,8 +230,28 @@ impl App {
         ctx.request_repaint();
     }
 
+    pub fn is_view_full(&self) -> bool {
+        self.view.as_ref().map_or(self.settings.full, |v| v.full)
+    }
+
     pub fn set_full(&mut self, full: bool) {
-        self.settings.full = full;
+        if let Some(view) = &mut self.view {
+            view.full = full;
+            self.settings.set_windowed(&view.side, !full);
+        } else {
+            self.settings.full = full;
+        }
+        self.save();
+    }
+
+    pub fn toggle_windowed(&mut self, side: &str) {
+        let now_windowed = !self.settings.windowed.contains(side);
+        self.settings.set_windowed(side, now_windowed);
+        if let Some(view) = &mut self.view
+            && view.side == side
+        {
+            view.full = !now_windowed;
+        }
         self.save();
     }
 
@@ -254,16 +279,26 @@ impl App {
 
     pub fn view_window(&mut self, ctx: &Context) {
         let Some(mut view) = self.view.take() else { return };
+        if !view.applied_os {
+            let os = view.stream.peer_os();
+            if !os.is_empty() {
+                view.applied_os = true;
+                view.full = self.settings.prefers_full(&view.side, os == "linux");
+            }
+        }
         let (area, scale) = (view.area, unit(ctx));
-        let part = |of: i32, share: f32| of as f32 * share / scale;
+        let win_w = ((area.width as f32 * 0.72).min(1280.0) / scale).max(640.0);
+        let win_h = ((area.height as f32 * 0.72).min(760.0) / scale).max(400.0);
+        let pos_x = area.x as f32 / scale + (area.width as f32 / scale - win_w).max(0.0) / 2.0;
+        let pos_y = area.y as f32 / scale + (area.height as f32 / scale - win_h).max(0.0) / 2.0;
         let mut builder = egui::ViewportBuilder::default()
             .with_title(self.settings.name(&view.side))
             .with_icon(ICON.clone())
             .with_transparent(false)
-            .with_inner_size(vec2(part(area.width, 2.0 / 3.0), part(area.height, 2.0 / 3.0)))
-            .with_position(pos2(part(area.x, 1.0) + part(area.width, 1.0 / 6.0), part(area.y, 1.0) + part(area.height, 1.0 / 6.0)));
+            .with_inner_size(vec2(win_w, win_h))
+            .with_position(pos2(pos_x, pos_y));
         if view.drawn >= 2 && view.relocating == 0 {
-            builder = builder.with_fullscreen(self.settings.full);
+            builder = builder.with_fullscreen(view.full);
         }
         let mut keep = true;
         ctx.show_viewport_immediate(id(), builder, |ui, _| {
@@ -297,7 +332,7 @@ impl App {
                         view.relocating = 3;
                     }
                     _ => {
-                        if self.settings.full {
+                        if view.full {
                             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
                         }
                         ctx.send_viewport_cmd(ViewportCommand::Focus);

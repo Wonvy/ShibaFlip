@@ -72,6 +72,7 @@ impl Previews {
 enum MainAction {
     Go(String),
     Disconnect(String),
+    ToggleWindowed(String),
     Remove(String),
     UnpairAll,
     Setup,
@@ -191,6 +192,7 @@ impl App {
             match act {
                 MainAction::Go(side) => self.go(&side, ctx),
                 MainAction::Disconnect(side) => self.disconnect_side(&side),
+                MainAction::ToggleWindowed(side) => self.toggle_windowed(&side),
                 MainAction::Remove(side) => self.remove_side(&side),
                 MainAction::UnpairAll => self.unpair_all(),
                 MainAction::Setup => self.open_setup(ctx),
@@ -337,6 +339,12 @@ impl App {
                     }
                     if ui.add_enabled(is_viewing || has_preview, egui::Button::new(t("断开连接"))).clicked() {
                         chosen = Some(MainAction::Disconnect(side.clone()));
+                        ui.close();
+                    }
+                    let is_win = self.settings.windowed.contains(&side);
+                    let win_label = if is_win { t("✔ 窗口模式") } else { t("窗口模式") };
+                    if ui.button(win_label).clicked() {
+                        chosen = Some(MainAction::ToggleWindowed(side.clone()));
                         ui.close();
                     }
                     if ui.button(t("设置")).clicked() {

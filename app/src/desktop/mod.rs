@@ -4,6 +4,8 @@ use crate::picture::Image;
 
 #[cfg(test)]
 pub mod fake;
+#[cfg(any(target_os = "linux", test))]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod mac;
 #[cfg(windows)]
@@ -38,7 +40,9 @@ pub fn current() -> Option<std::sync::Arc<dyn Desktop>> {
     return Some(std::sync::Arc::new(windows::WindowsDesktop));
     #[cfg(target_os = "macos")]
     return Some(std::sync::Arc::new(mac::MacDesktop));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    return linux::LinuxDesktop::available().then(|| std::sync::Arc::new(linux::LinuxDesktop) as std::sync::Arc<dyn Desktop>);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     None
 }
 
@@ -62,7 +66,9 @@ pub fn screens() -> Vec<Area> {
     return windows::screens();
     #[cfg(target_os = "macos")]
     return mac::screens();
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    return linux::screens();
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     vec![]
 }
 
@@ -72,6 +78,8 @@ pub fn cursor() -> Option<(i32, i32)> {
     return Some(windows::cursor());
     #[cfg(target_os = "macos")]
     return mac::cursor();
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    return linux::cursor();
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     None
 }

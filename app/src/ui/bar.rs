@@ -526,8 +526,9 @@ impl App {
             let button = egui::Button::new(text).frame_when_inactive(false).min_size(vec2(ui.available_width(), 26.0));
             ui.add(button.right_text("")).clicked()
         };
-        if row(ui, if self.settings.full { t("✔ 全屏") } else { t("全屏") }) {
-            self.set_full(!self.settings.full);
+        let full_now = self.is_view_full();
+        if row(ui, if full_now { t("✔ 全屏") } else { t("全屏") }) {
+            self.set_full(!full_now);
             return true;
         }
         if row(ui, if self.settings.audio { t("✔ 声音") } else { t("声音") }) {

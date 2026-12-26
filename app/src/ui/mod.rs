@@ -538,7 +538,7 @@ impl App {
                     self.go(side, ctx);
                 }
             }
-            Event::Shortcut(Shortcut::Full) => self.set_full(!self.settings.full),
+            Event::Shortcut(Shortcut::Full) => self.set_full(!self.is_view_full()),
             Event::Shortcut(Shortcut::NextScreen) => self.next_screen(ctx),
             Event::Done(text) => {
                 self.busy = false;

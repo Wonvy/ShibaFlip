@@ -17,7 +17,7 @@
 </div>
 
 > [!NOTE]
-> **版本说明（v0.6.0）：** 请在所有配对电脑上安装**同一版本**。同局域网设备默认走 0 延迟本地直连；跨公网远程支持自建免费的 Cloudflare Workers 云中继（[`relay/`](relay/)）与内置 `cloudflared` 隧道直连。
+> **版本说明（v0.7.0）：** 请在所有配对电脑上安装**同一版本**。全面支持 **Windows**、**macOS** 与 **Linux（x86_64 X11/Xorg 及无界面 `--host` 后台被控模式）**，支持局域网默认直连、按电脑独立设置窗口模式、Cloudflare Workers 云中继（[`relay/`](relay/)）与内置 `cloudflared` 隧道。
 
 ---
 
@@ -75,12 +75,12 @@
 
 ## 平台支持
 
-| 功能 | Windows（Rust 新版） | macOS（Rust 新版，13+） | Linux（旧版 Python） |
+| 功能 | Windows（Rust 新版） | macOS（Rust 新版，13+） | Linux（Rust 新版，X11/Xorg） |
 | :--- | :---: | :---: | :---: |
-| 查看并操作其他电脑 | ✓ | ✓ | 未实测 |
-| 被其他电脑查看和操作 | ✓ | ✓ *（需授权录屏与辅助功能）* | 不支持 |
-| 切换显示器接口（DDC/CI） | 未实测 | 未实测 *（Apple 芯片需 `m1ddc`）* | 未实测 *（需 `ddcutil`）* |
-| 6 位数字配对、深浅色与在线更新 | ✓ | ✓ | — |
+| 查看并操作其他电脑 | ✓ | ✓ | ✓ *（完整桌面客户端）* |
+| 被其他电脑查看和操作 | ✓ | ✓ *（需授权录屏与辅助功能）* | ✓ *（X11/Xorg + `--host` 后台常驻）* |
+| 切换显示器接口（DDC/CI） | 未实测 | 未实测 *（Apple 芯片需 `m1ddc`）* | 旧版 Python *（需 `ddcutil`）* |
+| 6 位配对、独立窗口模式与公网中继 | ✓ | ✓ | ✓ |
 | 联动可选硬件盒子 | 未实测 | 未实测 | 未实测 |
 
 ---
@@ -96,11 +96,11 @@
   - 首次打开若被系统拦截：前往 **系统设置 → 隐私与安全性**，点击 **仍要打开**。
   - 询问能否查找本地网络设备时请选择**允许**，否则无法自动发现其他电脑。
   - 如需被其他电脑远程操作，请在隐私设置中打开**屏幕录制**和**辅助功能**权限后重新打开软件。
-- **Linux（旧版 Python）**：保留供 Linux 使用，不再新增功能且不能与 Rust 版互通。需要 **Python 3.13+**：
+- **Linux（x86_64，X11/Xorg —— 特别适合 Proxmox / NAS 里的 Debian、Ubuntu 虚拟机）**：下载 [**`shibaflip-linux-x86_64`**](https://github.com/Wonvy/ShibaFlip/releases/latest/download/shibaflip-linux-x86_64) 并赋予执行权限（`chmod +x shibaflip-linux-x86_64`），登录时选 **GNOME on Xorg** / X11 会话，可直接打开界面或一行命令纯后台常驻被控：
   ```bash
-  python3 -m pip install pillow
-  python3 software/shibaflip.pyw
+  DISPLAY=:0 ./shibaflip-linux-x86_64 --host --code "<你的配对码>" --side C --name Debian
   ```
+  从 Windows / Mac 连入 Linux 主机时**默认以清爽窗口模式打开**（随时可按 `Ctrl+Alt+Enter` 或在设置/卡片右键菜单切换全屏）。
 
 ### 2. 三十秒连接两台电脑
 

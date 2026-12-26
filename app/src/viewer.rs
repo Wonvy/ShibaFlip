@@ -67,6 +67,7 @@ struct Inside {
     frames: usize,
     screen: usize,
     screens: usize,
+    peer_os: String,
     audio_on: Arc<AtomicBool>,
     clip: Option<Arc<clipboard::Sync>>,
     pending_drop: Option<(Vec<PathBuf>, Option<[f64; 2]>)>,
@@ -139,6 +140,7 @@ impl Stream {
             frames: 0,
             screen: 0,
             screens: 1,
+            peer_os: String::new(),
             audio_on: audio_on.clone(),
             clip: None,
             pending_drop: None,
@@ -194,6 +196,11 @@ impl Stream {
     pub fn screen(&self) -> (usize, usize) {
         let inside = self.0.lock().unwrap();
         (inside.screen, inside.screens)
+    }
+
+    /// 对方主机汇报的操作系统（如 "windows"、"macos"、"linux"）。
+    pub fn peer_os(&self) -> String {
+        self.0.lock().unwrap().peer_os.clone()
     }
 
     pub fn remote(&self) -> Remote {
@@ -339,6 +346,9 @@ fn run(
                 } else {
                     inside.screen = message["screen"].as_u64()? as usize;
                     inside.screens = message["screens"].as_u64()? as usize;
+                    if let Some(os) = message["os"].as_str() {
+                        inside.peer_os = os.to_string();
+                    }
                 }
             }
             _ => continue,
