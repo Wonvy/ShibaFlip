@@ -606,7 +606,7 @@ impl App {
     }
 }
 
-/// 不抢焦点、不进任务栏，并取消 Windows 11 透明无边框窗口的 1px 顶边线，保持极简观感。
+/// 转为真正的无边框透明悬浮窗：彻底去掉 Win32 标题栏、系统关闭按钮（避免右上角红块透出）和 1px 顶边线，不抢焦点、不进任务栏。
 #[cfg(windows)]
 fn keep_out_of_the_way(frame: &eframe::Frame) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -617,12 +617,25 @@ fn keep_out_of_the_way(frame: &eframe::Frame) {
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
     let window = HWND(handle.hwnd.get() as *mut _);
     unsafe {
-        let (style, wanted) =
-            (GetWindowLongPtrW(window, GWL_EXSTYLE), (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize);
-        if style & wanted != wanted {
-            SetWindowLongPtrW(window, GWL_EXSTYLE, style | wanted);
+        let style = GetWindowLongPtrW(window, GWL_STYLE);
+        let strip = (WS_CAPTION | WS_BORDER | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0 as isize;
+        let want_style = (style & !strip) | (WS_POPUP.0 as isize);
+        let ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        let want_ex = (ex & !(WS_EX_WINDOWEDGE.0 as isize)) | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize;
+        if style != want_style || ex != want_ex {
+            SetWindowLongPtrW(window, GWL_STYLE, want_style);
+            SetWindowLongPtrW(window, GWL_EXSTYLE, want_ex);
             let none = DWMWA_COLOR_NONE;
             let _ = DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, (&raw const none).cast(), size_of::<u32>() as u32);
+            let _ = SetWindowPos(
+                window,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
     }
 }

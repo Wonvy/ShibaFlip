@@ -154,6 +154,7 @@ impl App {
         let builder = egui::ViewportBuilder::default()
             .with_icon(ICON.clone())
             .with_title(t("连接电脑"))
+            .with_transparent(false)
             .with_inner_size(SIZE)
             .with_resizable(false)
             .with_maximize_button(false);

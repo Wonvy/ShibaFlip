@@ -259,6 +259,7 @@ impl App {
         let mut builder = egui::ViewportBuilder::default()
             .with_title(self.settings.name(&view.side))
             .with_icon(ICON.clone())
+            .with_transparent(false)
             .with_inner_size(vec2(part(area.width, 2.0 / 3.0), part(area.height, 2.0 / 3.0)))
             .with_position(pos2(part(area.x, 1.0) + part(area.width, 1.0 / 6.0), part(area.y, 1.0) + part(area.height, 1.0 / 6.0)));
         if view.drawn >= 2 && view.relocating == 0 {

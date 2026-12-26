@@ -129,6 +129,7 @@ impl App {
         let builder = egui::ViewportBuilder::default()
             .with_title("ShibaFlip")
             .with_icon(ICON.clone())
+            .with_transparent(false)
             .with_inner_size(vec2(width, height + 96.0))
             .with_resizable(false)
             .with_maximize_button(false);

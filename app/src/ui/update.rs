@@ -80,6 +80,7 @@ impl App {
         let builder = egui::ViewportBuilder::default()
             .with_icon(ICON.clone())
             .with_title(t("有新版本"))
+            .with_transparent(false)
             .with_inner_size(vec2(440.0, 380.0))
             .with_resizable(false)
             .with_maximize_button(false);

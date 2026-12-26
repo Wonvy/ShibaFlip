@@ -103,6 +103,7 @@ impl App {
         let builder = egui::ViewportBuilder::default()
             .with_icon(ICON.clone())
             .with_title(t("设置"))
+            .with_transparent(false)
             .with_inner_size(vec2(width, height))
             .with_maximize_button(false);
         let mut keep = true;
