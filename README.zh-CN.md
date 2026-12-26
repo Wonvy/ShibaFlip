@@ -17,7 +17,7 @@
 </div>
 
 > [!NOTE]
-> **版本说明（v0.5.0）：** 请在所有配对电脑上安装**同一版本**。Windows 端已完成局域网双机互联、声音同步、双向剪贴板与文件共享实测验证；macOS、DDC/CI 切屏与 V0.2 硬件设计仍在持续完善中。
+> **版本说明（v0.6.0）：** 请在所有配对电脑上安装**同一版本**。同局域网设备默认走 0 延迟本地直连；跨公网远程支持自建免费的 Cloudflare Workers 云中继（[`relay/`](relay/)）与内置 `cloudflared` 隧道直连。
 
 ---
 
@@ -35,7 +35,7 @@
 | 分组卡片式设置页 | 悬浮条、悬停预览与快捷菜单 |
 | :---: | :---: |
 | <img src="docs/images/settings-window.png" alt="ShibaFlip 设置窗口" width="100%"> | <img src="docs/images/floating-bar.png" alt="ShibaFlip 悬浮条、悬停预览与快捷菜单" width="100%"> |
-| *三大分组卡片整齐排布：多显示器 DDC/CI 输入源、配对码与远程开关、外观主题、语言、日志与在线更新。* | *字母悬停中心放大、8 FPS 实时预览与跨屏拖拽传文件（左）；右键一键切换全屏、声音、分辨率上限与多屏（右），底部红线提示正在被操作。* |
+| *三大分组卡片整齐排布：多显示器 DDC/CI 输入源、配对码、公网中继与 `cloudflared` 隧道、外观主题、语言、日志与在线更新。* | *字母悬停中心放大、8 FPS 实时预览与跨屏拖拽传文件（左）；右键一键切换全屏、声音、分辨率上限与多屏（右），底部红线提示正在被操作。* |
 
 </div>
 
@@ -47,9 +47,12 @@
   - 两台电脑同时打开软件，进入新手引导（或点击主窗口 **连接电脑**），软件会自动发现同一局域网下的其他设备。
   - 点击列表中的目标电脑，输入对方屏幕上的 **6 位数字** 即可自动完成连接：底层通过 **SPAKE2** 协议安全验证并自动交换高强度长配对码、自动分配不冲突的电脑代号并同步名称。
   - 若局域网限制广播，也支持手动输入 IP 地址配对；设置页同时支持一键复制/粘贴长配对码。
-- **端到端加密的局域网远程桌面**
-  - 纯局域网点对点直连，**无需云服务器、无需账号登录**。
-  - 使用 **Noise 协议**（`Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s`）全程加密，每次连接生成临时 Curve25519 密钥保障前向保密。
+- **端到端加密的局域网优先 + 跨公网远程桌面**
+  - **局域网默认本地快速直连**：同一局域网下始终走本地 TCP 0 延迟直连，最高 **60 FPS**，绝不绕路中继。
+  - **跨公网远程访问（类 RustDesk 云中继 + `cloudflared` 隧道）**：
+    - **Cloudflare Workers 零知识中继（[`relay/`](relay/)）**：三步免费部署到自己的 Cloudflare 账号，在配对电脑的设置页填入同一个中继地址，即可跨公网实时看到设备在线并一键穿透 NAT 远程连接。
+    - **内置 `cloudflared` 临时隧道 & 独立远程地址**：可在设置页一键拉起 `cloudflared` 临时隧道（`https://xxx.trycloudflare.com`），或在电脑列表里直接填写固定隧道域名 / Tailscale / DDNS 地址（`https://...`、`wss://...` 或 `host:port`），控制端**无需安装 `cloudflared`** 即可原生直连。
+  - 全程采用 **Noise 协议**（`Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s`）端到端加密，每次连接生成临时 Curve25519 密钥保障前向保密，中继与隧道服务器均无法看到任何画面、声音、剪贴板或键鼠明文。
   - 高性能原生截屏（Windows 使用 **DXGI 桌面复制** 并自动回退 GDI；macOS 13+ 使用 **ScreenCaptureKit**），配合 64 px 增量条带差异检测、多核 SIMD JPEG 压缩与静止高清补帧，最高 **60 FPS**，可选分辨率上限（`自动` / `2160` / `1440` / `1080` / `720`）。
   - 聚焦时完整接管键盘（包含 `Alt+Tab`、`Win` / `Command` 等系统按键），内置**防无限嵌套保护**（`WDA_EXCLUDEFROMCAPTURE` 截屏排除 + 双向互连自动断开），支持 `Ctrl+Alt+←/→` 秒切多屏。
 - **实时声音同步、双向剪贴板与跨屏拖拽传文件（Windows）**
@@ -196,6 +199,7 @@ python -m unittest discover tests
 | 目录 | 内容说明 |
 | :--- | :--- |
 | [`app/`](app/) | 新版原生客户端（Rust，Windows & macOS），含配对引导、在线更新、多语言与 Mac 打包脚本 |
+| [`relay/`](relay/) | 可选的自托管 Cloudflare Workers + Durable Objects 零知识云中继（跨公网远程穿透） |
 | [`software/`](software/) | 旧版 Python 跨平台客户端（保留给 Linux） |
 | [`firmware/`](firmware/) | 树莓派 Pico W 切换盒与 XIAO ESP32-C3 遥控器固件（MicroPython） |
 | [`hardware/`](hardware/) | KiCad 原理图、四层 PCB、Gerber 打样文件、BOM 与贴片坐标 |

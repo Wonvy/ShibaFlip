@@ -15,10 +15,13 @@ pub mod log;
 pub mod monitors;
 pub mod pair;
 pub mod picture;
+pub mod relay;
 pub mod settings;
 pub mod switcher;
+pub mod tunnel;
 pub mod update;
 pub mod viewer;
+pub mod ws;
 
 /// 后台线程告诉界面的事情。
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +29,14 @@ pub enum Event {
     Peers(usize),
     /// 别的电脑：代号 -> 地址和名字。
     Sides(std::collections::BTreeMap<String, lan::Peer>),
+    /// 中继服务器上的在线电脑：代号 -> 名称和是否允许远程。
+    RelayPeers(std::collections::BTreeMap<String, relay::RelayPeer>),
+    /// 中继服务器连接状态。
+    RelayStatus(relay::RelayStatus),
+    /// 设置里手动测试中继服务器的结果。
+    RelayProbe(Result<(), String>),
+    /// 本机 cloudflared 隧道状态。
+    Tunnel(tunnel::TunnelState),
     /// 有另一台电脑和本机用了同一个代号，该本机换一个。
     Clash,
     /// 有电脑的时钟和本机差得太多，消息不能采用。
@@ -35,8 +46,8 @@ pub enum Event {
     Place([f64; 3]),
     /// 正在操作本机的人数、所有在看的人数。
     Viewers(usize, usize),
-    /// 有配对电脑开始远程操作本机（带对方 IP，用于自动断开反向远程窗口，防止无限嵌套）。
-    Operating(std::net::IpAddr),
+    /// 有配对电脑开始远程操作本机（带对方 IP 或代号，用于自动断开反向远程窗口，防止无限嵌套）。
+    Operating(Option<std::net::IpAddr>, Option<String>),
     Shortcut(Shortcut),
     Flip(String),
     Show,

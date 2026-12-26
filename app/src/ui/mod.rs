@@ -16,8 +16,8 @@ use shibaflip::lang::{self, t, tf};
 use shibaflip::monitors::{Monitor, Monitors, SystemMonitors};
 use shibaflip::settings::{Settings, Theme};
 use shibaflip::switcher::{Hands, flip};
-use shibaflip::viewer::Stream;
-use shibaflip::{Event, Notify, Shortcut, code, control, desktop, host, link, log};
+use shibaflip::viewer::{Stream, Target};
+use shibaflip::{Event, Notify, Shortcut, code, control, desktop, host, link, log, relay, tunnel};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -85,6 +85,11 @@ struct App {
     monitors: Arc<dyn Monitors>,
     lan: Option<Arc<Lan>>,
     host: Option<host::Host>,
+    relay: Option<relay::Relay>,
+    relay_peers: BTreeMap<String, relay::RelayPeer>,
+    relay_status: relay::RelayStatus,
+    tunnel: Option<tunnel::Tunnel>,
+    tunnel_state: tunnel::TunnelState,
     #[cfg(any(windows, target_os = "macos"))]
     hook: keyboard::Hook,
     /// 盒子上各台电脑有没有电。
@@ -167,6 +172,11 @@ impl App {
             events,
             lan: None,
             host: None,
+            relay: None,
+            relay_peers: BTreeMap::new(),
+            relay_status: relay::RelayStatus::Off,
+            tunnel: None,
+            tunnel_state: tunnel::TunnelState::Off,
             power: BTreeMap::new(),
             places: BTreeMap::new(),
             scanned: vec![],
@@ -216,6 +226,15 @@ impl App {
     }
 
     fn start_lan(&mut self) {
+        if let Some(tunnel) = self.tunnel.take() {
+            tunnel.stop();
+        }
+        self.tunnel_state = tunnel::TunnelState::Off;
+        if let Some(relay) = self.relay.take() {
+            relay.stop();
+        }
+        self.relay_peers.clear();
+        self.relay_status = relay::RelayStatus::Off;
         if let Some(lan) = self.lan.take() {
             lan.stop();
         }
@@ -225,11 +244,14 @@ impl App {
         log::info(
             "app",
             format!(
-                "start_lan: this_pc={} remote={} strong_code={} code_set={} known={:?}",
+                "start_lan: this_pc={} count={} remote={} strong_code={} relay_set={} endpoints={} tunnel={} known={:?}",
                 self.settings.this_pc,
+                self.settings.count,
                 self.settings.remote,
                 code::is_strong(&pair_code),
-                !pair_code.is_empty(),
+                !self.settings.relay.is_empty(),
+                self.settings.endpoints.len(),
+                self.settings.tunnel,
                 self.settings.known
             ),
         );
@@ -259,6 +281,50 @@ impl App {
                 }
             }
         }
+        if !self.settings.relay.is_empty() && code::is_strong(&pair_code) {
+            let incoming = self.host.as_ref().map(|h| h.incoming_handler());
+            self.relay = relay::Relay::start(
+                &self.settings.relay,
+                &pair_code,
+                self.settings.this_pc.clone(),
+                self.settings.my_name(),
+                self.host.is_some(),
+                self.notify.clone(),
+                incoming,
+            );
+        }
+        if self.settings.tunnel {
+            self.start_tunnel();
+        }
+    }
+
+    fn start_tunnel(&mut self) {
+        if let Some(old) = self.tunnel.take() {
+            old.stop();
+        }
+        let Some(host) = &self.host else {
+            self.tunnel_state = tunnel::TunnelState::Off;
+            return;
+        };
+        match tunnel::Tunnel::start(host.port(), self.notify.clone()) {
+            Ok(t) => self.tunnel = Some(t),
+            Err(err) => {
+                log::warn("tunnel", format!("start failed: {err}"));
+                self.tunnel_state = tunnel::TunnelState::Error(err);
+            }
+        }
+    }
+
+    fn stop_tunnel(&mut self) {
+        if let Some(old) = self.tunnel.take() {
+            old.stop();
+        }
+        self.tunnel_state = tunnel::TunnelState::Off;
+    }
+
+    fn probe_relay(&self, raw: String) {
+        let notify = self.notify.clone();
+        thread::spawn(move || notify(Event::RelayProbe(relay::probe(&raw))));
     }
 
     fn scan(&self) {
@@ -271,16 +337,50 @@ impl App {
         self.view.as_ref().map_or(&self.settings.this_pc, |v| &v.side)
     }
 
-    /// 那台电脑的地址，或不能看的原因。
-    fn reach(&self, side: &str) -> Result<SocketAddr, &'static str> {
+    /// 解析连接目标（严格局域网优先：同局域网默认 0 延迟直连；不在局域网时再回退公网地址或云中继）。
+    fn reach(&self, side: &str) -> Result<Target, &'static str> {
         if !code::is_strong(&self.settings.lan_code) {
             return Err(t("还没有连接电脑，点一下开始"));
         }
-        match self.places.get(side) {
-            None => Err(t("离线。那台电脑要开着 ShibaFlip，并连着同一个路由器")),
-            Some(peer) if peer.address.port() == 0 => Err(t("对方没有允许远程，请在那台电脑的设置里勾选")),
-            Some(peer) => Ok(peer.address),
+        // 1. 局域网默认优先本地直连
+        if let Some(peer) = self.places.get(side) {
+            if peer.address.port() == 0 {
+                return Err(t("对方没有允许远程，请在那台电脑的设置里勾选"));
+            }
+            return Ok(Target::Direct(peer.address));
         }
+        // 2. 已配置的直连/cloudflared 隧道地址
+        if let Some(addr) = self.settings.endpoints.get(side).filter(|s| !s.trim().is_empty()) {
+            return Ok(Target::Address(addr.trim().to_string()));
+        }
+        // 3. 类 RustDesk 云中继在线设备
+        if let Some(peer) = self.relay_peers.get(side) {
+            if !peer.remote {
+                return Err(t("对方没有允许远程，请在那台电脑的设置里勾选"));
+            }
+            if let Some(relay) = &self.relay {
+                return Ok(Target::Relay { side: side.to_string(), dialer: relay.dialer() });
+            }
+        }
+        if !self.settings.relay.is_empty() || !self.settings.endpoints.is_empty() {
+            Err(t("离线。请检查局域网或中继/隧道设置"))
+        } else {
+            Err(t("离线。那台电脑要开着 ShibaFlip，并连着同一个路由器"))
+        }
+    }
+
+    /// 目标电脑是否可通过公网远程（中继在线或已配置远程地址），且当前不在局域网里。
+    fn remote_only_kind(&self, side: &str) -> Option<bool> {
+        if side == self.settings.this_pc || self.places.contains_key(side) || !code::is_strong(&self.settings.lan_code) {
+            return None;
+        }
+        if self.settings.endpoints.get(side).is_some_and(|s| !s.trim().is_empty()) {
+            return Some(false); // 显式配置了隧道/公网地址
+        }
+        if self.relay_peers.get(side).is_some_and(|p| p.remote) {
+            return Some(true); // 中继实时在线
+        }
+        None
     }
 
     /// 点击或快捷键：给它设过显示器接口，或接着盒子，就真的切过去；否则看远程画面。
@@ -321,10 +421,10 @@ impl App {
                 self.bar.hint(&text);
                 self.say(text);
             }
-            Ok(address) if self.view.as_ref().is_none_or(|v| v.side != side) => {
-                log::info("ui", format!("look({side}) opening remote view at {address}"));
+            Ok(target) if self.view.as_ref().is_none_or(|v| v.side != side) => {
+                log::info("ui", format!("look({side}) opening remote view via {}", target.describe()));
                 let area = self.bar_area(ctx);
-                self.open_view(side, address, area, ctx);
+                self.open_view(side, target, area, ctx);
             }
             Ok(_) => {}
         }
@@ -410,6 +510,33 @@ impl App {
             Event::Sides(places) => {
                 self.meet_places(places);
             }
+            Event::RelayPeers(peers) => {
+                let mut changed = false;
+                for (side, peer) in &peers {
+                    if !peer.name.is_empty() && !self.settings.names.contains_key(side) {
+                        self.settings.names.insert(side.clone(), peer.name.clone());
+                        changed = true;
+                    }
+                }
+                let need = self.settings.fit_count(peers.keys());
+                if need > self.settings.count {
+                    self.settings.count = need;
+                    self.bar.settle();
+                    changed = true;
+                }
+                self.relay_peers = peers;
+                if changed {
+                    self.save();
+                }
+            }
+            Event::RelayStatus(status) => {
+                self.relay_status = status;
+            }
+            Event::RelayProbe(Ok(())) => self.note(t("中继连接正常").into()),
+            Event::RelayProbe(Err(err)) => self.note(tf("中继测试失败：{}", &[&err])),
+            Event::Tunnel(state) => {
+                self.tunnel_state = state;
+            }
             Event::Clash => self.change_side(),
             Event::WrongClock => self.say(t("有一台电脑的时间不准，请把两台的时钟都设成自动对时")),
             Event::Paired(result) => self.paired(result, ctx),
@@ -428,11 +555,15 @@ impl App {
                 }
                 (self.operating, self.watching) = (operating, watching);
             }
-            Event::Operating(peer_ip) => {
+            Event::Operating(peer_ip, peer_side) => {
                 // 对方正在操作本机时，如果本机恰好开着对方的远程窗口，立即关掉避免互相嵌套和键盘钩子打架
-                if self.view.as_ref().is_some_and(|v| v.peer_ip == peer_ip) {
+                let matches = self.view.as_ref().is_some_and(|v| {
+                    peer_ip.is_some_and(|ip| v.peer_ip == Some(ip))
+                        || peer_side.as_deref() == Some(v.side.as_str())
+                });
+                if matches {
                     let side = self.view.as_ref().unwrap().side.clone();
-                    log::warn("ui", format!("auto-closing remote view of {side} to prevent mutual nesting with {peer_ip}"));
+                    log::warn("ui", format!("auto-closing remote view of {side} to prevent mutual nesting"));
                     self.close_view();
                 }
             }
@@ -500,8 +631,12 @@ impl App {
     }
 
     fn peek(&self, side: &str, size: (u32, u32)) -> Result<Stream, &'static str> {
-        let address = self.reach(side)?;
-        Ok(Stream::start(address, &self.settings.lan_code, "peek", size, 8.0, self.notify.clone()))
+        match self.reach(side)? {
+            Target::Direct(address) => {
+                Ok(Stream::start(address, &self.settings.lan_code, "peek", size, 8.0, self.notify.clone()))
+            }
+            Target::Address(_) | Target::Relay { .. } => Err(t("公网远程，点击卡片直接连接")),
+        }
     }
 }
 

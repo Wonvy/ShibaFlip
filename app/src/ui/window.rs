@@ -8,6 +8,8 @@ const GAP: f32 = 14.0;
 const MARGIN: f32 = 22.0;
 const FOOTER: f32 = 40.0;
 const ONLINE: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
+const REMOTE_ONLINE: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
+const REMOTE_PILL: Color32 = Color32::from_rgb(0x25, 0x63, 0xEB);
 
 fn id() -> ViewportId {
     ViewportId::from_hash_of("main")
@@ -211,7 +213,8 @@ impl App {
             // 上半部分：实时屏幕预览区
             let preview_rect = Rect::from_min_max(place.min + vec2(6.0, 6.0), pos2(place.max.x - 6.0, place.max.y - FOOTER));
             ui.painter().rect_filled(preview_rect, 9.0, Color32::from_gray(0x11));
-            let online = active || self.places.contains_key(&side);
+            let lan_online = active || self.places.contains_key(&side);
+            let remote_kind = self.remote_only_kind(&side);
             if active {
                 if let Some(tex) = &self.previews.local_tex {
                     draw_thumbnail(ui, tex, preview_rect);
@@ -228,6 +231,10 @@ impl App {
                 match stream.state() {
                     State::Live => {
                         let _ = screen.draw(ui, preview_rect.shrink(1.0));
+                        let tag = ui.painter().layout_no_wrap(t("局域网").into(), FontId::proportional(10.0), Color32::WHITE);
+                        let pill = Rect::from_min_size(preview_rect.min + vec2(6.0, 6.0), tag.size() + vec2(10.0, 4.0));
+                        ui.painter().rect_filled(pill, 5.0, Color32::from_black_alpha(150));
+                        ui.painter().galley(pill.min + vec2(5.0, 2.0), tag, Color32::WHITE);
                     }
                     State::Connecting => {
                         ui.painter().text(preview_rect.center(), Align2::CENTER_CENTER, t("正在连接…"), FontId::proportional(12.0), Color32::from_gray(0x90));
@@ -239,16 +246,24 @@ impl App {
                         ui.painter().text(preview_rect.center(), Align2::CENTER_CENTER, t("连接不上"), FontId::proportional(12.0), Color32::from_gray(0x90));
                     }
                 }
+            } else if let Some(via_relay) = remote_kind {
+                let tag = ui.painter().layout_no_wrap(t("公网远程").into(), FontId::proportional(10.0), Color32::WHITE);
+                let pill = Rect::from_min_size(preview_rect.min + vec2(6.0, 6.0), tag.size() + vec2(10.0, 4.0));
+                ui.painter().rect_filled(pill, 5.0, REMOTE_PILL.gamma_multiply(0.9));
+                ui.painter().galley(pill.min + vec2(5.0, 2.0), tag, Color32::WHITE);
+                let label = if via_relay { t("远程在线 · 点击连接") } else { t("远程地址 · 点击连接") };
+                ui.painter().text(preview_rect.center() + vec2(0.0, 4.0), Align2::CENTER_CENTER, label, FontId::proportional(12.0), Color32::from_rgb(0xBF, 0xDB, 0xFE));
             } else {
                 let status_label = match self.places.get(&side) {
                     Some(peer) if peer.address.port() == 0 => t("未开启远程"),
+                    _ if self.relay_peers.get(&side).is_some_and(|p| !p.remote) => t("未开启远程"),
                     _ => t("离线"),
                 };
                 ui.painter().text(preview_rect.center(), Align2::CENTER_CENTER, status_label, FontId::proportional(12.0), Color32::from_gray(0x7A));
             }
             ui.painter().rect_stroke(preview_rect, 9.0, (1.0, Color32::from_white_alpha(18)), egui::StrokeKind::Inside);
 
-            // 下半部分：字母徽章 + 电脑名称 + 在线状态点
+            // 下半部分：字母徽章 + 电脑名称 + 在线状态点（绿=局域网直连，蓝=公网远程，灰=离线）
             let footer_y = place.max.y - FOOTER / 2.0;
             let badge = Rect::from_center_size(pos2(place.min.x + 22.0, footer_y), vec2(22.0, 22.0));
             ui.painter().rect_filled(badge, CornerRadius::same(6), if active { ink() } else { shade(0xDF, 0x3D) });
@@ -264,7 +279,13 @@ impl App {
             let name_pos = pos2(badge.max.x + 8.0, footer_y - name.size().y / 2.0);
             ui.painter().with_clip_rect(Rect::from_min_max(pos2(badge.max.x + 6.0, place.max.y - FOOTER), pos2(place.max.x - 22.0, place.max.y)))
                 .galley(name_pos, name, ink());
-            let dot_color = if online { ONLINE } else { shade(0xB8, 0x55) };
+            let dot_color = if lan_online {
+                ONLINE
+            } else if remote_kind.is_some() {
+                REMOTE_ONLINE
+            } else {
+                shade(0xB8, 0x55)
+            };
             ui.painter().circle_filled(pos2(place.max.x - 14.0, footer_y), 3.5, dot_color);
 
             // 卡片描边（当前电脑或悬停时更清晰）

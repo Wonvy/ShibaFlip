@@ -367,6 +367,9 @@ impl App {
             let place = self.settings.place;
             lan.update(|info| info.place = place);
         }
+        if let (Some(relay), Some(place)) = (&self.relay, self.settings.place) {
+            relay.send_place(place);
+        }
         self.bar.settle(); // 拖出屏幕的部分收回来，和其他电脑保持一致
     }
 

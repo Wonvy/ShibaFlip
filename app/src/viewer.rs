@@ -1,13 +1,53 @@
 //! 观看的一方：接收画面，并把键鼠操作送过去。
-use crate::link::{self, Outlet};
+use crate::link::{self, Inlet, Outlet};
 use crate::picture::{Patch, expand};
-use crate::{Event, Notify, audio, clipboard, log};
+use crate::{Event, Notify, audio, clipboard, log, relay, ws};
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::io;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
+
+/// 远程连接目标：局域网直连（最高优先级）、自定义公网/cloudflared 地址、或云中继。
+#[derive(Clone)]
+pub enum Target {
+    /// 局域网直连 TCP（0 延迟优先通道）。
+    Direct(SocketAddr),
+    /// 自定义公网地址：支持 cloudflared 隧道（https:// / wss://）或 host[:port] 直连。
+    Address(String),
+    /// 通过 Cloudflare Workers 中继穿透 NAT。
+    Relay { side: String, dialer: relay::Dialer },
+}
+
+impl From<SocketAddr> for Target {
+    fn from(addr: SocketAddr) -> Self {
+        Self::Direct(addr)
+    }
+}
+
+impl Target {
+    pub fn is_lan(&self) -> bool {
+        matches!(self, Self::Direct(_))
+    }
+
+    pub fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        match self {
+            Self::Direct(addr) => Some(addr.ip()),
+            _ => None,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Direct(addr) => format!("LAN {addr}"),
+            Self::Address(url) => format!("Direct/Tunnel {url}"),
+            Self::Relay { side, .. } => format!("Relay -> {side}"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -54,18 +94,33 @@ impl Remote {
 }
 
 impl Stream {
-    pub fn start(address: SocketAddr, code: &str, mode: &str, size: (u32, u32), fps: f64, notify: Notify) -> Self {
-        Self::start_inner(address, code, mode, size, fps, None, false, notify)
+    pub fn start(address: impl Into<Target>, code: &str, mode: &str, size: (u32, u32), fps: f64, notify: Notify) -> Self {
+        Self::start_inner(address.into(), None, code, mode, size, fps, None, false, notify)
     }
 
     /// 完整远程控制流：同时开启声音同步（可静音）和双向剪贴板/文件共享。
-    pub fn start_view(address: SocketAddr, code: &str, size: (u32, u32), fps: f64, audio: bool, notify: Notify) -> Self {
-        Self::start_inner(address, code, "view", size, fps, Some(audio), true, notify)
+    pub fn start_view(address: impl Into<Target>, code: &str, size: (u32, u32), fps: f64, audio: bool, notify: Notify) -> Self {
+        Self::start_inner(address.into(), None, code, "view", size, fps, Some(audio), true, notify)
+    }
+
+    /// 带本机代号标识的完整远程流（跨公网中继或隧道时也能准确防互相嵌套）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_view_from(
+        target: Target,
+        my_side: &str,
+        code: &str,
+        size: (u32, u32),
+        fps: f64,
+        audio: bool,
+        notify: Notify,
+    ) -> Self {
+        Self::start_inner(target, Some(my_side.to_string()), code, "view", size, fps, Some(audio), true, notify)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn start_inner(
-        address: SocketAddr,
+        target: Target,
+        my_side: Option<String>,
         code: &str,
         mode: &str,
         size: (u32, u32),
@@ -89,6 +144,9 @@ impl Stream {
             pending_drop: None,
         }));
         let mut first = json!({"mode": mode, "size": [size.0, size.1], "fps": fps});
+        if let Some(side) = my_side {
+            first["side"] = json!(side);
+        }
         if let Some(on) = audio {
             first["audio"] = json!(on);
         }
@@ -98,7 +156,7 @@ impl Stream {
         let first = first.to_string();
         let (shared, code) = (inside.clone(), code.to_string());
         thread::spawn(move || {
-            let _ = run(address, &code, &first, audio.is_some(), clip, &audio_on, &shared, &notify);
+            let _ = run(target, &code, &first, audio.is_some(), clip, &audio_on, &shared, &notify);
             let mut inside = shared.lock().unwrap();
             (inside.state, inside.outlet, inside.clip) = (State::Closed, None, None);
             drop(inside);
@@ -164,9 +222,45 @@ impl Drop for Stream {
     }
 }
 
+fn connect_target(target: &Target, code: &str, limit: usize) -> io::Result<(Outlet, Inlet)> {
+    match target {
+        Target::Direct(addr) => link::connect(*addr, code, limit),
+        Target::Address(raw) => {
+            let raw = raw.trim();
+            if raw.starts_with("ws://")
+                || raw.starts_with("wss://")
+                || raw.starts_with("http://")
+                || raw.starts_with("https://")
+            {
+                let sock = ws::connect(raw, Duration::from_secs(10))?;
+                let tcp = ws::into_local_tcp(sock)?;
+                link::open(tcp, code, false, limit)
+            } else {
+                let host_port = if raw.contains(':') && (!raw.contains('[') || raw.contains("]:")) {
+                    raw.to_string()
+                } else {
+                    format!("{raw}:{}", link::PORT)
+                };
+                let mut last_err = None;
+                for addr in host_port.to_socket_addrs()? {
+                    match TcpStream::connect_timeout(&addr, Duration::from_secs(6)) {
+                        Ok(tcp) => return link::open(tcp, code, false, limit),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "could not connect")))
+            }
+        }
+        Target::Relay { side, dialer } => {
+            let tcp = dialer.dial(side)?;
+            link::open(tcp, code, false, limit)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
-    address: SocketAddr,
+    target: Target,
     code: &str,
     first: &str,
     with_audio: bool,
@@ -175,15 +269,16 @@ fn run(
     shared: &Mutex<Inside>,
     notify: &Notify,
 ) -> Option<()> {
-    log::info("viewer", format!("connecting to {address}"));
-    let (outlet, mut inlet) = match link::connect(address, code, 64 << 20) {
+    let label = target.describe();
+    log::info("viewer", format!("connecting via {label}"));
+    let (outlet, mut inlet) = match connect_target(&target, code, 64 << 20) {
         Ok(pair) => pair,
         Err(err) => {
-            log::warn("viewer", format!("connect to {address} failed: {err}"));
+            log::warn("viewer", format!("connect via {label} failed: {err}"));
             return None;
         }
     };
-    log::info("viewer", format!("connected to {address}"));
+    log::info("viewer", format!("connected via {label}"));
     outlet.send(b'J', first.as_bytes());
     let player = with_audio.then(|| {
         let p = audio::Player::start();

@@ -17,7 +17,7 @@ Free, open-source, end-to-end encrypted — **works with or without hardware.**
 </div>
 
 > [!NOTE]
-> **Active Development (v0.5.0):** Install the **same version** on all paired computers. Windows-to-Windows LAN remote, audio sync, and bidirectional clipboard/file sharing are actively tested; macOS, DDC/CI monitor switching, and V0.2 hardware designs continue to be refined.
+> **Active Development (v0.6.0):** Install the **same version** on all paired computers. Same-LAN devices automatically use zero-latency local connections; cross-internet remote access works via the self-hostable Cloudflare Workers relay ([`relay/`](relay/)) or built-in `cloudflared` tunnel support.
 
 ---
 
@@ -35,7 +35,7 @@ Free, open-source, end-to-end encrypted — **works with or without hardware.**
 | Settings, DDC/CI & Preferences | Floating Bar, Live Preview & Quick Menu |
 | :---: | :---: |
 | <img src="docs/images/settings-window.png" alt="ShibaFlip Settings Window" width="100%"> | <img src="docs/images/floating-bar.png" alt="ShibaFlip Floating Bar, Hover Preview, and Context Menu" width="100%"> |
-| *Organized 3-card Settings for DDC/CI monitor inputs, LAN pairing, Light/Dark themes, languages, logs, and online updates.* | *Center-zoom hover badges with 8 FPS preview and drag-to-switch file drop (left), plus right-click controls for fullscreen, audio, resolution, and displays (right).* |
+| *Organized 3-card Settings for DDC/CI monitor inputs, LAN pairing, Relay server, `cloudflared` tunnel, themes, logs, and updates.* | *Center-zoom hover badges with 8 FPS preview and drag-to-switch file drop (left), plus right-click controls for fullscreen, audio, resolution, and displays (right).* |
 
 </div>
 
@@ -47,9 +47,12 @@ Free, open-source, end-to-end encrypted — **works with or without hardware.**
   - Open ShibaFlip on both computers—nearby machines appear automatically in the built-in pairing wizard.
   - Click a discovered computer and type the **6-digit number** shown on its screen. Underneath, ShibaFlip runs **SPAKE2** password-authenticated key exchange to automatically exchange a high-entropy pairing key, assign non-conflicting computer IDs, and sync names.
   - Supports manual IP entry when UDP discovery is blocked by network rules, plus copy/paste for the full pairing code in Settings.
-- **End-to-End Encrypted LAN Remote Desktop**
-  - Direct peer-to-peer streaming over your local network with **no cloud servers** and no accounts.
-  - Secured with the **Noise Protocol** (`Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s`) with ephemeral Curve25519 keys for forward secrecy.
+- **End-to-End Encrypted LAN-First & Cross-Internet Remote Desktop**
+  - **LAN-First by Default**: Computers on the same network always connect directly over local LAN TCP with zero relay overhead and 60 FPS responsiveness.
+  - **Cross-Internet Remote Access (RustDesk-Style Relay + `cloudflared` Tunnel)**:
+    - **Cloudflare Workers Relay ([`relay/`](relay/))**: Deploy your own free zero-knowledge relay in 3 commands (`npm run deploy`). Paste the Relay URL into Settings on your paired PCs to see remote online status and connect across any NAT/firewall over TLS port 443.
+    - **Built-In `cloudflared` Quick Tunnel & Direct Endpoints**: Start a `cloudflared` quick tunnel (`https://xxx.trycloudflare.com`) directly in Settings, or paste a Cloudflare Named Tunnel / Tailscale / DDNS address (`https://...`, `wss://...`, or `host:port`)—**no `cloudflared` needed on the viewing PC**.
+  - Secured everywhere with the **Noise Protocol** (`Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s`) with ephemeral Curve25519 keys for forward secrecy—neither relays nor tunnels ever see plaintext screen, audio, clipboard, or input data.
   - High-speed native capture (**DXGI Desktop Duplication** with GDI fallback on Windows; **ScreenCaptureKit** on macOS 13+), 64 px horizontal delta band diffing, multi-core SIMD JPEG compression, progressive clarity refinement, up to **60 FPS**, and selectable resolution caps (`Auto`, `2160p`, `1440p`, `1080p`, `720p`).
   - Full keyboard capture when focused (including `Alt+Tab` and `Win`/`Command` keys), **anti-nesting protection** (`WDA_EXCLUDEFROMCAPTURE` + mutual-loop auto-close), and instant multi-monitor switching (`Ctrl+Alt+←/→`).
 - **Low-Latency Audio Sync, Clipboard & Cross-Screen File Drag-and-Drop (Windows)**
@@ -196,6 +199,7 @@ python -m unittest discover tests
 | Path | Description |
 | :--- | :--- |
 | [`app/`](app/) | Native Rust desktop app (Windows & macOS), pairing, updates, i18n, and macOS bundler |
+| [`relay/`](relay/) | Optional self-hosted Cloudflare Workers + Durable Objects zero-knowledge relay for cross-internet access |
 | [`software/`](software/) | Legacy Python desktop app (kept for Linux) |
 | [`firmware/`](firmware/) | MicroPython firmware for the Raspberry Pi Pico W box and XIAO ESP32-C3 remote |
 | [`hardware/`](hardware/) | KiCad schematics, 4-layer PCB layout, Gerbers, BOM, and SMT placement files |

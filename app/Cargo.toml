@@ -1,6 +1,6 @@
 [package]
 name = "shibaflip"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 description = "在局域网里快速切换和操作多台电脑"
@@ -22,6 +22,8 @@ sys-locale = "0.3"
 rfd = { version = "0.18", default-features = false }
 pollster = "1"
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
+native-tls = "0.2"
+base64 = "0.23"
 raw-window-handle = "0.6"
 serialport = { version = "4", default-features = false }
 

@@ -71,7 +71,8 @@ impl Screen {
 
 pub struct View {
     pub side: String,
-    pub peer_ip: IpAddr,
+    pub peer_ip: Option<IpAddr>,
+    via_wan: bool,
     stream: Stream,
     screen: Screen,
     area: Area,
@@ -138,7 +139,7 @@ impl View {
 }
 
 impl App {
-    pub fn open_view(&mut self, side: &str, address: SocketAddr, area: Area, ctx: &Context) {
+    pub fn open_view(&mut self, side: &str, target: Target, area: Area, ctx: &Context) {
         // 窗口不关，只换画面，所以切换很快
         let old = self.view.take();
         let (area, drawn, protected) = old.as_ref().map_or((area, 0, false), |v| (v.area, v.drawn, v.protected));
@@ -150,13 +151,24 @@ impl App {
             }
         };
         let asked = if old.is_some() { window } else { wanted(window, self.settings.height) };
+        let peer_ip = target.peer_ip();
+        let via_wan = !target.is_lan();
         self.capture(None);
-        let stream = Stream::start_view(address, &self.settings.lan_code, asked, 60.0, self.settings.audio, self.notify.clone());
+        let stream = Stream::start_view_from(
+            target,
+            &self.settings.this_pc,
+            &self.settings.lan_code,
+            asked,
+            60.0,
+            self.settings.audio,
+            self.notify.clone(),
+        );
         let screen = Screen::default();
         let (side, captured) = (side.to_string(), false);
         self.view = Some(View {
             side,
-            peer_ip: address.ip(),
+            peer_ip,
+            via_wan,
             stream,
             screen,
             area,
@@ -332,6 +344,7 @@ impl App {
                 view.stream.drop_files(dropped_paths, drop_at);
             }
             let text = match view.stream.state() {
+                State::Connecting if view.via_wan => t("通过远程通道连接中…"),
                 State::Connecting => t("正在连接…"),
                 State::Blocked => t(NO_PICTURE),
                 State::Live => "",

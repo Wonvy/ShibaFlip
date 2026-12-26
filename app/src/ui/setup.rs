@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 const KEEP: &str = "不切换";
 const HEAD: f32 = 24.0;
 const ROW: f32 = 34.0;
-/// 本机和名称两列的宽度。
-const FIXED: f32 = 196.0;
+/// 本机、名称和可选公网远程地址三列的宽度。
+const FIXED: f32 = 410.0;
 const COLUMN: f32 = 168.0;
 
 fn id() -> ViewportId {
@@ -39,6 +39,7 @@ impl Draft {
         self.values.count -= 1;
         let gone = side_id(self.values.count);
         self.values.names.remove(&gone);
+        self.values.endpoints.remove(&gone);
         for sides in self.values.inputs.values_mut() {
             sides.remove(&gone);
         }
@@ -104,8 +105,8 @@ impl App {
         let usable: Vec<Monitor> = self.scanned.iter().filter(|m| m.current.is_some()).cloned().collect();
         let usable = arrange(usable, &self.settings.monitor_order, |m| &m.key);
         let table = draft.values.count.min(6) as f32 * ROW + HEAD;
-        let width = (FIXED + usable.len() as f32 * COLUMN + 72.0).clamp(580.0, 1080.0);
-        let height = (388.0 + table).clamp(470.0, 720.0);
+        let width = (FIXED + usable.len() as f32 * COLUMN + 72.0).clamp(640.0, 1140.0);
+        let height = (472.0 + table).clamp(560.0, 780.0);
         let builder = egui::ViewportBuilder::default()
             .with_icon(ICON.clone())
             .with_title(t("设置"))
@@ -175,10 +176,10 @@ impl App {
 
         ui.add_space(6.0);
 
-        // 2. 局域网与远程卡片
+        // 2. 局域网与远程卡片（局域网默认直连；支持云中继 + cloudflared 隧道跨公网）
         section_card(ui, t("局域网与远程"), |ui| {
             ui.horizontal(|ui| {
-                ui.add_sized([54.0, 24.0], egui::Label::new(t("配对码")));
+                ui.add_sized([68.0, 24.0], egui::Label::new(t("配对码")));
                 let input_w = (ui.available_width() - 148.0).max(180.0);
                 ui.add_sized([input_w, 26.0], egui::TextEdit::singleline(&mut draft.values.lan_code));
                 if ui.add_enabled(!draft.values.lan_code.is_empty(), egui::Button::new(t("复制")).min_size(vec2(64.0, 26.0))).clicked() {
@@ -194,6 +195,72 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add(egui::Button::new(t("新手引导")).min_size(vec2(0.0, 26.0))).clicked() {
                         *open_guide = true;
+                    }
+                });
+            });
+            ui.separator();
+            // 类 RustDesk 云中继（Cloudflare Workers）：填同一地址即可跨公网自动发现并连接，同局域网仍默认直连
+            ui.horizontal(|ui| {
+                ui.add_sized([68.0, 24.0], egui::Label::new(t("中继服务器")));
+                let status_w = 56.0;
+                let input_w = (ui.available_width() - 78.0 - status_w).max(160.0);
+                ui.add_sized(
+                    [input_w, 26.0],
+                    egui::TextEdit::singleline(&mut draft.values.relay)
+                        .hint_text("https://shibaflip-relay.xxx.workers.dev"),
+                );
+                if ui.add_enabled(!draft.values.relay.trim().is_empty(), egui::Button::new(t("测试")).min_size(vec2(56.0, 26.0))).clicked() {
+                    draft.hint = t("正在测试中继…").into();
+                    self.probe_relay(draft.values.relay.clone());
+                }
+                let (st_text, st_col) = match &self.relay_status {
+                    relay::RelayStatus::Connected => (t("已连接"), Color32::from_rgb(0x22, 0xC5, 0x5E)),
+                    relay::RelayStatus::Connecting => (t("连接中"), Color32::from_rgb(0xF5, 0x9E, 0x0B)),
+                    relay::RelayStatus::Error(_) => (t("异常"), ALERT),
+                    relay::RelayStatus::Off => ("", muted()),
+                };
+                if !st_text.is_empty() {
+                    ui.label(RichText::new(st_text).size(11.5).color(st_col));
+                }
+            });
+            // 内置 cloudflared 临时隧道：无需账号与中继，一键生成 https://xxx.trycloudflare.com
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut draft.values.tunnel, t("自动开启 cloudflared 临时隧道"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match &self.tunnel_state {
+                        tunnel::TunnelState::Ready(url) => {
+                            let url = url.clone();
+                            if ui.add(egui::Button::new(t("停止隧道")).min_size(vec2(0.0, 26.0))).clicked() {
+                                self.stop_tunnel();
+                            }
+                            if ui.add(egui::Button::new(t("复制")).min_size(vec2(52.0, 26.0))).clicked() {
+                                ui.copy_text(url.clone());
+                                draft.hint = t("隧道地址已复制").into();
+                            }
+                            ui.add(egui::Label::new(RichText::new(url).size(11.5).color(Color32::from_rgb(0x25, 0x63, 0xEB))).truncate());
+                        }
+                        tunnel::TunnelState::Starting => {
+                            if ui.add(egui::Button::new(t("停止隧道")).min_size(vec2(0.0, 26.0))).clicked() {
+                                self.stop_tunnel();
+                            }
+                            ui.label(grey(t("隧道启动中…")).size(11.5));
+                        }
+                        tunnel::TunnelState::Error(err) => {
+                            let msg = err.clone();
+                            if ui.add_enabled(self.host.is_some(), egui::Button::new(t("开启隧道")).min_size(vec2(0.0, 26.0))).clicked() {
+                                self.start_tunnel();
+                            }
+                            ui.add(egui::Label::new(RichText::new(msg).size(11.0).color(ALERT)).truncate());
+                        }
+                        tunnel::TunnelState::Off => {
+                            if tunnel::find_binary().is_some() {
+                                if ui.add_enabled(self.host.is_some(), egui::Button::new(t("开启隧道")).min_size(vec2(0.0, 26.0))).clicked() {
+                                    self.start_tunnel();
+                                }
+                            } else {
+                                ui.label(grey(t("未检测到 cloudflared")).size(11.5));
+                            }
+                        }
                     }
                 });
             });
@@ -249,6 +316,7 @@ impl App {
             };
             title(ui, cell(0.0, 0, 52.0), t("本机"));
             title(ui, cell(56.0, 0, 134.0), t("名称"));
+            title(ui, cell(196.0, 0, 208.0), t("远程地址"));
             for (n, side) in sides.iter().enumerate() {
                 put(ui, cell(0.0, n + 1, 52.0), &mut |ui| drop(ui.radio_value(&mut draft.values.this_pc, side.clone(), side)));
                 let name = draft.values.names.entry(side.clone()).or_default();
@@ -256,6 +324,21 @@ impl App {
                 put(ui, cell(56.0, n + 1, 134.0), &mut |ui| {
                     drop(ui.add_sized([128.0, 24.0], egui::TextEdit::singleline(name).hint_text(&hint)));
                 });
+                if *side == draft.values.this_pc {
+                    let local_hint = match &self.tunnel_state {
+                        tunnel::TunnelState::Ready(url) => url.as_str(),
+                        _ => t("本机"),
+                    };
+                    put(ui, cell(196.0, n + 1, 208.0), &mut |ui| {
+                        ui.add(egui::Label::new(RichText::new(local_hint).size(11.5).color(muted())).truncate());
+                    });
+                } else {
+                    let ep = draft.values.endpoints.entry(side.clone()).or_default();
+                    let ep_hint = t("可选：https://... 或 IP:端口");
+                    put(ui, cell(196.0, n + 1, 208.0), &mut |ui| {
+                        drop(ui.add_sized([200.0, 24.0], egui::TextEdit::singleline(ep).hint_text(ep_hint)));
+                    });
+                }
             }
             let mut order: Vec<String> = usable.iter().map(|m| m.key.clone()).collect();
             let slot = |n: usize| vec2(FIXED + n as f32 * COLUMN, 0.0);
@@ -385,10 +468,21 @@ impl App {
             .collect();
         (self.settings.this_pc, self.settings.count, self.settings.inputs) = (new.this_pc, new.count, inputs);
         (self.settings.lan_code, self.settings.remote) = (new.lan_code, new.remote);
+        self.settings.relay = new.relay.trim().to_string();
+        self.settings.tunnel = new.tunnel;
+        self.settings.endpoints = new
+            .endpoints
+            .into_iter()
+            .filter(|(s, _)| *s != self.settings.this_pc)
+            .map(|(s, v)| (s, v.trim().to_string()))
+            .filter(|(_, v)| !v.is_empty())
+            .collect();
         self.say(t("设置已保存"));
         self.save();
         let now = &self.settings;
-        if (&old.lan_code, old.remote, &old.this_pc) != (&now.lan_code, now.remote, &now.this_pc) {
+        if (&old.lan_code, old.remote, &old.this_pc, &old.relay, old.tunnel)
+            != (&now.lan_code, now.remote, &now.this_pc, &now.relay, now.tunnel)
+        {
             self.start_lan();
         }
         self.bar.settle();

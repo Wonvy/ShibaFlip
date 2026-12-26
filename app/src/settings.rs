@@ -66,6 +66,12 @@ pub struct Settings {
     pub known: Vec<IpAddr>,
     /// 看过新手引导了。
     pub guided: bool,
+    /// 公网云中继服务器地址（如 https://shibaflip-relay.xxx.workers.dev），留空则仅使用局域网。
+    pub relay: String,
+    /// 各台电脑可选的公网直连或 cloudflared 隧道地址（代号 -> URL 或 host:port）。
+    pub endpoints: BTreeMap<String, String>,
+    /// 本机自动拉起 cloudflared 临时隧道。
+    pub tunnel: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,6 +111,9 @@ impl Default for Settings {
             skip: String::new(),
             known: vec![],
             guided: false,
+            relay: String::new(),
+            endpoints: BTreeMap::new(),
+            tunnel: false,
         }
     }
 }
@@ -161,6 +170,17 @@ impl Settings {
         let known: Vec<String> = words(&value["known"]);
         found.known = known.iter().filter_map(|ip| ip.parse().ok()).take(16).collect();
         found.guided = value["guided"].as_bool() == Some(true);
+        let wan = &value["wan"];
+        found.relay = wan["relay"].as_str().unwrap_or_default().trim().to_string();
+        found.tunnel = wan["tunnel"].as_bool() == Some(true);
+        for (side, endpoint) in object(&wan["endpoints"]) {
+            if let (true, Some(addr)) = (is_side(&side), endpoint.as_str()) {
+                let addr = addr.trim();
+                if !addr.is_empty() {
+                    found.endpoints.insert(side, addr.to_string());
+                }
+            }
+        }
         let height = value["view"]["height"].as_u64().unwrap_or(0) as u32;
         found.height = if HEIGHTS.contains(&height) { height } else { 0 };
         if let Some(side) = value["this_pc"].as_str().filter(|s| found.sides().iter().any(|v| v == s)) {
@@ -178,6 +198,7 @@ impl Settings {
             "known": self.known, "guided": self.guided, "order": self.order, "monitor_order": self.monitor_order, "language": self.language,
             "theme": match self.theme { Theme::Auto => "auto", Theme::Light => "light", Theme::Dark => "dark" },
             "update": {"auto": self.auto_update, "skip": self.skip},
+            "wan": {"relay": self.relay, "endpoints": self.endpoints, "tunnel": self.tunnel},
         });
         let temporary = path.with_extension("tmp");
         std::fs::write(&temporary, serde_json::to_vec_pretty(&value)?)?;
@@ -261,6 +282,9 @@ mod tests {
         let path = file("trip");
         let mut settings = Settings { count: 60, this_pc: "BH".into(), remote: true, height: 1080, ..Default::default() };
         settings.names.insert("B".into(), "书房".into());
+        settings.relay = "https://relay.example.com".into();
+        settings.endpoints.insert("B".into(), "https://demo.trycloudflare.com".into());
+        settings.tunnel = true;
         settings.inputs.entry("m1".into()).or_default().insert("BH".into(), 18);
         settings.bar_at = Some((-7, 3));
         settings.move_place(0.5, 0.25, 10.0);

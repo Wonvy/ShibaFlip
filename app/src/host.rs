@@ -2,7 +2,7 @@
 use crate::desktop::{Desktop, Injector};
 use crate::link::{self, Inlet, Outlet};
 use crate::picture::Compressor;
-use crate::{Event, Notify, audio, clipboard, log};
+use crate::{Event, Notify, audio, clipboard, log, relay, ws};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -168,8 +168,24 @@ impl Shared {
     }
 
     fn serve(self: &Arc<Self>, stream: TcpStream) {
-        let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+        let peer_ip = stream.peer_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_loopback());
         let peer = stream.peer_addr().map_or_else(|_| "unknown".into(), |a| a.to_string());
+        // 同时兼容原版局域网直连 TCP 与 cloudflared / 反向代理的 HTTP WebSocket 升级（GET ...）
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut magic = [0u8; 4];
+        let stream = match stream.peek(&mut magic) {
+            Ok(4) if &magic == b"GET " => match ws::accept(stream).and_then(ws::into_local_tcp) {
+                Ok(local) => {
+                    log::info("host", format!("accepted websocket tunnel from {peer}"));
+                    local
+                }
+                Err(err) => {
+                    log::warn("host", format!("websocket upgrade failed from {peer}: {err}"));
+                    return;
+                }
+            },
+            _ => stream,
+        };
         // 配对码不对会在这里失败，对方什么也看不到（32 MB 上限用于剪贴板图片）
         let (outlet, mut inlet) = match link::open(stream, &self.code, true, 32 << 20) {
             Ok(pair) => pair,
@@ -199,8 +215,9 @@ impl Shared {
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.sessions.lock().unwrap().insert(id, (outlet.clone(), operator));
-        if operator && let Some(ip) = peer_ip {
-            (self.notify)(Event::Operating(ip));
+        let peer_side = first["side"].as_str().map(str::to_string);
+        if operator && (peer_ip.is_some() || peer_side.is_some()) {
+            (self.notify)(Event::Operating(peer_ip, peer_side));
         }
         self.viewers();
         if self.stopping.load(Ordering::SeqCst) {
@@ -352,6 +369,25 @@ impl Host {
     pub fn port(&self) -> u16 {
         self.address.port()
     }
+
+    /// 供中继客户端把对端连入的加密通道直接交给 Host 处理（共享会话上限与加密握手）。
+    pub fn incoming_handler(&self) -> relay::IncomingHandler {
+        let shared = self.shared.clone();
+        Arc::new(move |stream: TcpStream| {
+            if shared.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            if shared.count.load(Ordering::SeqCst) < MAX_SESSIONS {
+                shared.count.fetch_add(1, Ordering::SeqCst);
+                let owner = shared.clone();
+                thread::spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.serve(stream)));
+                    owner.count.fetch_sub(1, Ordering::SeqCst);
+                    drop(result);
+                });
+            }
+        })
+    }
 }
 
 impl Drop for Host {
@@ -388,5 +424,19 @@ mod tests {
                 .expect("Host::drop must release TCP port synchronously");
             drop(host);
         }
+    }
+
+    #[test]
+    fn accepts_websocket_remote_on_same_port() {
+        let code = code::generate();
+        let desktop = Arc::new(FakeDesktop::default());
+        let host = Host::start(&code, desktop, Arc::new(|_| ()), ([127, 0, 0, 1], 0).into()).unwrap();
+        let url = format!("ws://127.0.0.1:{}/ws", host.port());
+        let sock = ws::connect(&url, Duration::from_secs(3)).unwrap();
+        let tcp = ws::into_local_tcp(sock).unwrap();
+        let (out, mut inlet) = link::open(tcp, &code, false, 1 << 20).unwrap();
+        out.send(b'J', br#"{"mode":"peek","size":[320,180],"fps":10,"side":"B"}"#);
+        let (kind, payload) = inlet.receive().unwrap();
+        assert!(kind == b'J' || kind == b'F', "unexpected kind={kind}, len={}", payload.len());
     }
 }

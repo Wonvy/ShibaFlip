@@ -2901,8 +2901,9 @@ dependencies = [
 
 [[package]]
 name = "shibaflip"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "base64",
  "block2 0.6.2",
  "dispatch2",
  "eframe",
@@ -2912,6 +2913,7 @@ dependencies = [
  "hostname",
  "if-addrs",
  "jpeg-encoder",
+ "native-tls",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",

@@ -97,7 +97,25 @@ To let other computers control your Mac, enable **Screen Recording** and **Acces
 
 ---
 
-## Step 4: Lossless DDC/CI Monitor Input Switching
+## Step 4: Cross-Internet Remote Access (LAN-First)
+
+ShibaFlip **always connects directly over LAN** whenever two computers are on the same router (zero latency, 60 FPS). When you leave home or work across different networks, ShibaFlip automatically falls back to either of two zero-knowledge encrypted remote modes:
+
+1. **Cloudflare Workers Relay (RustDesk-style, automatic remote online status)**:
+   - Deploy your own free relay in 3 commands from [`relay/`](relay/README.md):
+     ```bash
+     cd relay && npm install && npx wrangler login && npm run deploy
+     ```
+   - Paste your Worker URL (`https://shibaflip-relay.<subdomain>.workers.dev`) into **Settings → Relay server** on all paired computers and click **Test** → **Save**.
+   - Away from your LAN, paired PCs show a blue **Remote** badge in the Main Window and connect in one click.
+2. **Built-in `cloudflared` Tunnel or Direct Address (no relay server required)**:
+   - On the host PC, enable **Auto-start cloudflared quick tunnel** (or click **Start tunnel**) in **Settings** to get an instant `https://xxx.trycloudflare.com` URL (or point your own permanent Cloudflare Named Tunnel to `http://127.0.0.1:47655`).
+   - Paste that URL (or a Tailscale / DDNS `host:port`) into the target computer's **Remote address** box on the viewing PC—**no `cloudflared` is required on the viewing PC**.
+   - Every stream remains end-to-end encrypted with Noise `NNpsk0` using your pairing code.
+
+---
+
+## Step 5: Lossless DDC/CI Monitor Input Switching
 
 <div align="center">
 <img src="docs/images/settings-window.png" alt="ShibaFlip Settings Window" width="600">
