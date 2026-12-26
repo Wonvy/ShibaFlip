@@ -2,15 +2,15 @@
 use super::*;
 use eframe::egui::{Rect, RichText, Sense, ViewportCommand};
 use shibaflip::monitors::{COMMON, input_name};
-use shibaflip::settings::{arrange, side_id};
+use shibaflip::settings::arrange;
 use shibaflip::update::VERSION;
 use std::collections::BTreeSet;
 
 const KEEP: &str = "不切换";
 const HEAD: f32 = 24.0;
 const ROW: f32 = 34.0;
-/// 本机、名称和可选公网远程地址三列的宽度。
-const FIXED: f32 = 410.0;
+/// 本机、名称、可选公网远程地址与行尾删除按钮四列的宽度。
+const FIXED: f32 = 442.0;
 const COLUMN: f32 = 168.0;
 
 fn id() -> ViewportId {
@@ -36,15 +36,8 @@ impl Draft {
     }
 
     fn shrink(&mut self) {
-        self.values.count -= 1;
-        let gone = side_id(self.values.count);
-        self.values.names.remove(&gone);
-        self.values.endpoints.remove(&gone);
-        for sides in self.values.inputs.values_mut() {
-            sides.remove(&gone);
-        }
-        if self.values.this_pc == gone {
-            self.values.this_pc = "A".into();
+        if let Some(target) = self.values.sides().into_iter().rev().find(|s| *s != self.values.this_pc) {
+            self.values.remove_side(&target);
         }
     }
 
@@ -104,9 +97,9 @@ impl App {
         let Some(mut draft) = self.draft.take() else { return };
         let usable: Vec<Monitor> = self.scanned.iter().filter(|m| m.current.is_some()).cloned().collect();
         let usable = arrange(usable, &self.settings.monitor_order, |m| &m.key);
-        let table = draft.values.count.min(6) as f32 * ROW + HEAD;
-        let width = (FIXED + usable.len() as f32 * COLUMN + 72.0).clamp(640.0, 1140.0);
-        let height = (472.0 + table).clamp(560.0, 780.0);
+        let table = draft.values.sides().len().clamp(1, 6) as f32 * ROW + HEAD;
+        let width = (FIXED + usable.len() as f32 * COLUMN + 72.0).clamp(660.0, 1160.0);
+        let height = (486.0 + table).clamp(570.0, 790.0);
         let builder = egui::ViewportBuilder::default()
             .with_icon(ICON.clone())
             .with_title(t("设置"))
@@ -147,10 +140,10 @@ impl App {
             self.table(ui, draft, usable, table);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new("＋").min_size(vec2(30.0, 26.0))).clicked() && draft.values.count < 1000 {
-                    draft.values.count += 1;
+                if ui.add(egui::Button::new("＋").min_size(vec2(30.0, 26.0))).clicked() {
+                    draft.values.add_side();
                 }
-                if ui.add_enabled(draft.values.count > 2, egui::Button::new("－").min_size(vec2(30.0, 26.0))).clicked() {
+                if ui.add_enabled(draft.values.sides().len() > 1, egui::Button::new("－").min_size(vec2(30.0, 26.0))).clicked() {
                     draft.shrink();
                 }
                 let hidden = self.scanned.len() - usable.len();
@@ -180,14 +173,20 @@ impl App {
         section_card(ui, t("局域网与远程"), |ui| {
             ui.horizontal(|ui| {
                 ui.add_sized([68.0, 24.0], egui::Label::new(t("配对码")));
-                let input_w = (ui.available_width() - 148.0).max(180.0);
+                let input_w = (ui.available_width() - 224.0).max(160.0);
                 ui.add_sized([input_w, 26.0], egui::TextEdit::singleline(&mut draft.values.lan_code));
-                if ui.add_enabled(!draft.values.lan_code.is_empty(), egui::Button::new(t("复制")).min_size(vec2(64.0, 26.0))).clicked() {
+                if ui.add_enabled(!draft.values.lan_code.is_empty(), egui::Button::new(t("复制")).min_size(vec2(58.0, 26.0))).clicked() {
                     ui.copy_text(draft.values.lan_code.clone());
                     draft.hint = t("配对码已复制").into();
                 }
-                if ui.add(egui::Button::new(t("生成")).min_size(vec2(64.0, 26.0))).clicked() {
+                if ui.add(egui::Button::new(t("生成")).min_size(vec2(58.0, 26.0))).clicked() {
                     draft.values.lan_code = code::generate();
+                }
+                if ui.add_enabled(!draft.values.lan_code.is_empty(), egui::Button::new(t("断开配对")).min_size(vec2(72.0, 26.0))).clicked() {
+                    draft.values.lan_code.clear();
+                    draft.values.remote = false;
+                    draft.values.hidden.clear();
+                    draft.hint = t("已断开配对").into();
                 }
             });
             ui.horizontal(|ui| {
@@ -198,6 +197,20 @@ impl App {
                     }
                 });
             });
+            if draft.values.remote
+                && let Some(missing) = desktop::missing_permission()
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tf("要让别的电脑操作这台 Mac，请允许“{}”，再重新打开 ShibaFlip", &[&missing]))
+                            .size(11.5)
+                            .color(ALERT),
+                    );
+                    if ui.add(egui::Button::new(t("打开系统设置")).min_size(vec2(0.0, 24.0))).clicked() {
+                        desktop::ask_permission();
+                    }
+                });
+            }
             ui.separator();
             // 类 RustDesk 云中继（Cloudflare Workers）：填同一地址即可跨公网自动发现并连接，同局域网仍默认直连
             ui.horizontal(|ui| {
@@ -317,6 +330,7 @@ impl App {
             title(ui, cell(0.0, 0, 52.0), t("本机"));
             title(ui, cell(56.0, 0, 134.0), t("名称"));
             title(ui, cell(196.0, 0, 208.0), t("远程地址"));
+            let mut to_remove: Option<String> = None;
             for (n, side) in sides.iter().enumerate() {
                 put(ui, cell(0.0, n + 1, 52.0), &mut |ui| drop(ui.radio_value(&mut draft.values.this_pc, side.clone(), side)));
                 let name = draft.values.names.entry(side.clone()).or_default();
@@ -338,7 +352,16 @@ impl App {
                     put(ui, cell(196.0, n + 1, 208.0), &mut |ui| {
                         drop(ui.add_sized([200.0, 24.0], egui::TextEdit::singleline(ep).hint_text(ep_hint)));
                     });
+                    put(ui, cell(406.0, n + 1, 30.0), &mut |ui| {
+                        let btn = egui::Button::new(RichText::new("×").color(muted())).frame_when_inactive(false).min_size(vec2(24.0, 24.0));
+                        if ui.add(btn).on_hover_text(t("删除")).clicked() {
+                            to_remove = Some(side.clone());
+                        }
+                    });
                 }
+            }
+            if let Some(gone) = to_remove {
+                draft.values.remove_side(&gone);
             }
             let mut order: Vec<String> = usable.iter().map(|m| m.key.clone()).collect();
             let slot = |n: usize| vec2(FIXED + n as f32 * COLUMN, 0.0);
@@ -468,15 +491,25 @@ impl App {
             .collect();
         (self.settings.this_pc, self.settings.count, self.settings.inputs) = (new.this_pc, new.count, inputs);
         (self.settings.lan_code, self.settings.remote) = (new.lan_code, new.remote);
+        self.settings.hidden = new.hidden;
+        self.settings.hidden.remove(&self.settings.this_pc);
         self.settings.relay = new.relay.trim().to_string();
         self.settings.tunnel = new.tunnel;
         self.settings.endpoints = new
             .endpoints
             .into_iter()
-            .filter(|(s, _)| *s != self.settings.this_pc)
+            .filter(|(s, _)| *s != self.settings.this_pc && !self.settings.hidden.contains(s))
             .map(|(s, v)| (s, v.trim().to_string()))
             .filter(|(_, v)| !v.is_empty())
             .collect();
+        for gone in self.settings.hidden.clone() {
+            if self.view.as_ref().is_some_and(|v| v.side == gone) {
+                self.close_view();
+            }
+            self.places.remove(&gone);
+            self.relay_peers.remove(&gone);
+            self.previews.drop_remote(&gone);
+        }
         self.say(t("设置已保存"));
         self.save();
         let now = &self.settings;

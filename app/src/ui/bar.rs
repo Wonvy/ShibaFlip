@@ -83,7 +83,7 @@ impl Bar {
 
 impl App {
     fn pill_size(&self) -> egui::Vec2 {
-        let count = self.settings.count;
+        let count = self.settings.ordered().len().max(1);
         vec2(count.min(PER_ROW) as f32 * CELL.x, count.div_ceil(PER_ROW) as f32 * CELL.y)
     }
 
@@ -196,9 +196,6 @@ impl App {
             let clipped = painter.with_clip_rect(whole);
             clipped.rect_filled(block, 3.0, ink());
             letters(&painter.with_clip_rect(block.intersect(whole)), paper());
-        }
-        if self.operating > 0 {
-            painter.rect_filled(whole.with_min_y(whole.max.y - 2.0), 1.0, ALERT); // 有人正在操作这台电脑
         }
         painter.rect_stroke(whole, 4.0, (1.0, shade(0xD2, 0x3C)), egui::StrokeKind::Outside);
         // 悬停卡片从中心向外平滑放大弹出，盖在相邻格上方，视觉焦点清晰
@@ -609,11 +606,12 @@ impl App {
     }
 }
 
-/// 不抢焦点、不进任务栏。因为根窗口带透明边距用于中心放大动效，不再让 DWM 画外框圆角阴影。
+/// 不抢焦点、不进任务栏，并取消 Windows 11 透明无边框窗口的 1px 顶边线，保持极简观感。
 #[cfg(windows)]
 fn keep_out_of_the_way(frame: &eframe::Frame) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::*;
     let Ok(handle) = frame.window_handle() else { return };
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
@@ -623,6 +621,8 @@ fn keep_out_of_the_way(frame: &eframe::Frame) {
             (GetWindowLongPtrW(window, GWL_EXSTYLE), (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize);
         if style & wanted != wanted {
             SetWindowLongPtrW(window, GWL_EXSTYLE, style | wanted);
+            let none = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, (&raw const none).cast(), size_of::<u32>() as u32);
         }
     }
 }

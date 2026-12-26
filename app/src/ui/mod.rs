@@ -406,6 +406,48 @@ impl App {
         }
     }
 
+    /// 断开与某台电脑的当前远程画面与实时预览（不删除卡片）。
+    fn disconnect_side(&mut self, side: &str) {
+        if self.view.as_ref().is_some_and(|v| v.side == side) {
+            self.close_view();
+        }
+        self.previews.drop_remote(side);
+        let name = self.settings.name(side);
+        self.say(tf("已断开与 {} 的连接", &[&name]));
+    }
+
+    /// 删除一台电脑卡片，并阻止局域网/中继心跳把它自动加回来（重新配对或点“＋”时恢复）。
+    fn remove_side(&mut self, side: &str) {
+        let name = self.settings.name(side);
+        if self.view.as_ref().is_some_and(|v| v.side == side) {
+            self.close_view();
+        }
+        self.previews.drop_remote(side);
+        self.places.remove(side);
+        self.relay_peers.remove(side);
+        if self.settings.remove_side(side) {
+            self.save();
+            self.draft = None;
+            self.bar.settle();
+            self.say(tf("已删除 {}", &[&name]));
+        }
+    }
+
+    /// 清空配对码并断开全部局域网/公网联动，方便重新配对。
+    fn unpair_all(&mut self) {
+        self.close_view();
+        self.previews.clear();
+        self.settings.lan_code.clear();
+        self.settings.known.clear();
+        self.settings.hidden.clear();
+        self.settings.remote = false;
+        self.save();
+        self.draft = None;
+        self.start_lan();
+        self.bar.settle();
+        self.say(t("已断开配对"));
+    }
+
     /// 全屏或窗口显示那台电脑，并用本机键鼠操作它。
     fn look(&mut self, side: &str, ctx: &Context) {
         if side == self.settings.this_pc {
@@ -510,7 +552,8 @@ impl App {
             Event::Sides(places) => {
                 self.meet_places(places);
             }
-            Event::RelayPeers(peers) => {
+            Event::RelayPeers(mut peers) => {
+                peers.retain(|side, _| !self.settings.hidden.contains(side));
                 let mut changed = false;
                 for (side, peer) in &peers {
                     if !peer.name.is_empty() && !self.settings.names.contains_key(side) {
@@ -620,14 +663,18 @@ impl App {
         }
     }
 
-    /// 悬浮条所在的那台显示器，用真实像素表示。
+    /// 悬浮条所在的那台显示器，用真实像素表示（Mac 上自动避开顶部菜单栏与刘海区域）。
     fn bar_area(&self, ctx: &Context) -> Area {
         let (x, y) = self.settings.bar_at.unwrap_or_default();
-        containing(&desktop::screens(), x, y).unwrap_or_else(|| {
+        let area = containing(&desktop::screens(), x, y).unwrap_or_else(|| {
             let size = ctx.input_for(ViewportId::ROOT, |i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
             let size = size * unit(ctx);
             Area::new(0, 0, size.x as i32, size.y as i32)
-        })
+        });
+        #[cfg(target_os = "macos")]
+        return desktop::mac::safe_bar_area(area);
+        #[cfg(not(target_os = "macos"))]
+        area
     }
 
     fn peek(&self, side: &str, size: (u32, u32)) -> Result<Stream, &'static str> {

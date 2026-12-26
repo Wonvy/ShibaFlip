@@ -182,6 +182,8 @@ impl App {
             notice: None,
         });
         ctx.send_viewport_cmd_to(id(), ViewportCommand::Focus);
+        #[cfg(target_os = "macos")]
+        desktop::mac::raise_bar();
         ctx.request_repaint();
     }
 
@@ -271,6 +273,10 @@ impl App {
             }
             if view.drawn < 2 {
                 view.drawn += 1;
+                #[cfg(target_os = "macos")]
+                if view.drawn == 2 {
+                    desktop::mac::raise_bar();
+                }
                 ctx.request_repaint();
             }
             // 安全地将现有远程窗口移到另一块本地显示器（退出全屏 -> 移动位置 -> 恢复全屏）

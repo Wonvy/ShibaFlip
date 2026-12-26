@@ -131,6 +131,8 @@ impl App {
                     ),
                 );
                 now.names = outcome.names;
+                now.hidden.remove(&now.this_pc);
+                now.hidden.remove(&outcome.other);
                 now.count = now.fit_count([].iter());
                 (now.remote, now.guided) = (guide.remote, true);
                 now.meet(outcome.address);
@@ -423,8 +425,9 @@ fn demo(ui: &Ui, area: Rect, sides: Vec<String>, home: &str, since: Instant) {
 }
 
 impl App {
-    /// 没有设过名字的电脑，用它自己报的名字；新出现的代号要显示得下。
-    pub fn meet_places(&mut self, places: BTreeMap<String, Peer>) {
+    /// 没有设过名字的电脑，用它自己报的名字；新出现的代号要显示得下（忽略用户手动删除的代号）。
+    pub fn meet_places(&mut self, mut places: BTreeMap<String, Peer>) {
+        places.retain(|side, _| !self.settings.hidden.contains(side));
         let before = self.settings.clone();
         for (side, peer) in &places {
             if !peer.name.is_empty() && *side != self.settings.this_pc {

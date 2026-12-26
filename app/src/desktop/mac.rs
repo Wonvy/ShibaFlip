@@ -9,7 +9,7 @@ use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
-use objc2_app_kit::{NSApplication, NSWindowCollectionBehavior};
+use objc2_app_kit::{NSApplication, NSScreen, NSWindowCollectionBehavior};
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::*;
 use objc2_core_media::{CMSampleBuffer, CMTime};
@@ -73,10 +73,50 @@ pub fn float_everywhere() {
     let Some(main) = MainThreadMarker::new() else { return };
     let wanted = NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary;
     for window in NSApplication::sharedApplication(main).windows().iter() {
-        if window.title().to_string().starts_with(OURS) && !window.collectionBehavior().contains(wanted) {
-            window.setCollectionBehavior(wanted);
-            window.setLevel(25); // 和菜单栏图标同一层
+        if window.title().to_string().starts_with(OURS) {
+            if !window.collectionBehavior().contains(wanted) {
+                window.setCollectionBehavior(wanted);
+            }
+            if window.level() < 101 {
+                window.setLevel(101); // NSPopUpMenuWindowLevel：浮于全屏远程窗口与菜单栏之上
+                window.setHidesOnDeactivate(false);
+                window.setHasShadow(false);
+            }
         }
+    }
+}
+
+/// 进入全屏远程画面后，把 Mac 上的悬浮条重新提到最前面（不抢焦点）。
+pub fn raise_bar() {
+    let Some(main) = MainThreadMarker::new() else { return };
+    for window in NSApplication::sharedApplication(main).windows().iter() {
+        if window.isVisible() && window.title().to_string() == "ShibaFlip-bar" {
+            window.setLevel(101);
+            window.orderFrontRegardless();
+        }
+    }
+}
+
+/// 避开 Mac 顶部的系统菜单栏与刘海区域，防止 Windows 同步过来的顶部坐标把悬浮条藏进刘海后面。
+pub fn safe_bar_area(area: Area) -> Area {
+    let Some(main) = MainThreadMarker::new() else { return area };
+    let screens = NSScreen::screens(main);
+    let mut top_inset = 0i32;
+    for screen in screens.iter() {
+        let f = screen.frame();
+        if (f.size.width.round() as i32 - area.width).abs() <= 2
+            && (f.size.height.round() as i32 - area.height).abs() <= 2
+        {
+            let v = screen.visibleFrame();
+            let top = ((f.origin.y + f.size.height) - (v.origin.y + v.size.height)).round() as i32;
+            top_inset = top.clamp(0, 64);
+            break;
+        }
+    }
+    if top_inset > 0 && area.height > top_inset + 60 {
+        Area::new(area.x, area.y + top_inset, area.width, area.height - top_inset)
+    } else {
+        area
     }
 }
 

@@ -1,17 +1,15 @@
-**新功能**
+**修复与体验优化**
 
-- **公网远程访问（局域网默认优先本地直连）**：
-  - **类 RustDesk 云中继（Cloudflare Workers）**：仓库新增 [`relay/`](https://github.com/Wonvy/ShibaFlip/tree/main/relay) 零知识中继服务（基于 Cloudflare Workers + Durable Objects WebSocket 休眠，三步免费部署）。在每台电脑设置页填入同一中继地址即可跨公网实时看到在线状态并穿透 NAT 远程操控；同局域网下仍默认走 0 延迟本地直连。
-  - **内置 `cloudflared` 隧道 & 自定义远程地址**：主机 47655 端口同时兼容直连 TCP 与 HTTP WebSocket 升级（`/ws`），设置页内置一键拉起 `cloudflared` 临时隧道（`https://xxx.trycloudflare.com`）与每台电脑独立的远程地址栏，控制端**无需安装 `cloudflared`** 即可通过 TLS WebSocket + Noise 端到端加密直连，也支持 Tailscale / DDNS / 公网端口直连。
-  - **清晰区分局域网与公网状态**：主窗口卡片绿色圆点 + `局域网` 标签表示本地直连（带 3 FPS 实时预览），蓝色圆点 + `公网远程` 标签表示跨网在线（点击即连，不空耗公网流量）。
-- **延续 v0.5.0 全部核心能力**：跨屏拖拽传文件、Windows WASAPI 实时声音同步、双向剪贴板/文件复制粘贴、多屏鼠标精准映射与防无限嵌套保护。
+- **Mac 悬浮条可见性修复**：Mac 端悬浮条层级提升至 `NSPopUpMenuWindowLevel (101)`，全屏远程 Windows 时自动置顶显示，并自动避开 MacBook 刘海和顶部菜单栏区域；设置页内直接提示缺失的“屏幕录制 / 辅助功能”权限并支持一键跳转系统设置。
+- **极简悬浮条外观**：移除悬浮条上的红色提示线，并取消 Windows 11 透明无边框窗口的 1px 顶部细线。
+- **主窗口缩略图右键菜单 & 删除/断开修复**：主窗口每张电脑卡片新增右键菜单（连接、断开连接、设置、删除、断开配对）；修复设置页 `－` 按钮在 2 台电脑时无法删除的问题，每行新增独立 `×` 删除按钮，且删除后的电脑不会被局域网心跳自动加回。
+- **包含 v0.6.0 全部公网远程能力**：局域网默认 0 延迟直连，跨公网支持 Cloudflare Workers 零知识中继（[`relay/`](https://github.com/Wonvy/ShibaFlip/tree/main/relay)）与内置 `cloudflared` 一键临时隧道/自定义地址直连。
 
 <!-- English -->
 
-**New**
+**Fixes & UX Improvements**
 
-- **Cross-Internet Remote Access (LAN-First by Default)**:
-  - **RustDesk-Style Cloud Relay (Cloudflare Workers)**: Includes a self-hostable zero-knowledge relay in [`relay/`](https://github.com/Wonvy/ShibaFlip/tree/main/relay) powered by Cloudflare Workers + Durable Objects WebSocket Hibernation (3-command free deploy). Paste the same Relay URL in Settings on your paired PCs to see remote online status and traverse NAT automatically—while devices on the same LAN always prefer direct 0 ms local connections.
-  - **Built-In `cloudflared` Quick Tunnel & Per-PC Direct Endpoints**: Host port `47655` seamlessly accepts both raw Noise TCP and HTTP WebSocket upgrades (`/ws`). Start a `cloudflared` quick tunnel (`https://xxx.trycloudflare.com`) directly from Settings or paste any `https://` / `wss://` / `host:port` (Tailscale, DDNS, Cloudflare Named Tunnel)—**no `cloudflared` needed on the viewing computer**, and all traffic stays end-to-end encrypted with Noise `NNpsk0`.
-  - **LAN vs. Remote Indicators**: Main window cards show a green dot + `LAN` badge with live 3 FPS thumbnails on local networks, and a blue dot + `Remote` badge for internet-reachable PCs (connect on click with zero idle bandwidth usage).
-- **Includes everything from v0.5.0**: Cross-screen drag-and-drop file transfer, real-time WASAPI audio sync, bidirectional clipboard/file copy-paste, accurate multi-monitor cursor mapping, and anti-nesting protection.
+- **macOS Floating Bar Visibility**: Raised macOS floating bar to `NSPopUpMenuWindowLevel (101)` so it stays visible above fullscreen remote desktop views, automatically insets below the macOS menu bar / MacBook notch, and shows a direct Screen Recording / Accessibility permission prompt with an **Open System Settings** button inside Settings.
+- **Minimalist Floating Bar**: Removed the red indicator bar and disabled Windows 11's 1px DWM top hairline on borderless transparent windows.
+- **Main Window Card Context Menu & Delete/Disconnect Fixes**: Right-click any computer card to **Connect**, **Disconnect**, open **Settings**, **Remove**, or **Unpair**; fixed Settings `−` button so computers can be deleted down to 1 (plus per-row `×` delete buttons and an **Unpair** button), and prevented LAN/relay heartbeats from resurrecting deleted cards.
+- **Includes everything from v0.6.0**: LAN-first automatic fast switching, self-hostable Cloudflare Workers zero-knowledge relay ([`relay/`](https://github.com/Wonvy/ShibaFlip/tree/main/relay)), built-in `cloudflared` quick tunnel, and per-PC remote addresses.

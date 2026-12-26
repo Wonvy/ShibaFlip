@@ -2,7 +2,7 @@
 use crate::lang::tf;
 use crate::pair::clean_name;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -72,6 +72,8 @@ pub struct Settings {
     pub endpoints: BTreeMap<String, String>,
     /// 本机自动拉起 cloudflared 临时隧道。
     pub tunnel: bool,
+    /// 用户主动删除/隐藏的电脑代号，防止局域网广播立即把它加回来（重新配对或点“＋”时会恢复）。
+    pub hidden: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,6 +116,7 @@ impl Default for Settings {
             relay: String::new(),
             endpoints: BTreeMap::new(),
             tunnel: false,
+            hidden: BTreeSet::new(),
         }
     }
 }
@@ -138,7 +141,7 @@ impl Settings {
     fn parse(value: &Value) -> Self {
         let mut found = Self::default();
         let object = |v: &Value| v.as_object().cloned().unwrap_or_default();
-        found.count = value["count"].as_u64().map_or(3, |v| v.clamp(2, 1000) as usize);
+        found.count = value["count"].as_u64().map_or(3, |v| v.clamp(1, 1000) as usize);
         found.lan_code = value["lan_code"].as_str().unwrap_or_default().to_string();
         for (side, name) in object(&value["names"]) {
             if let (true, Some(name)) = (is_side(&side), name.as_str()) {
@@ -170,6 +173,11 @@ impl Settings {
         let known: Vec<String> = words(&value["known"]);
         found.known = known.iter().filter_map(|ip| ip.parse().ok()).take(16).collect();
         found.guided = value["guided"].as_bool() == Some(true);
+        for side in words(&value["hidden"]) {
+            if is_side(&side) {
+                found.hidden.insert(side);
+            }
+        }
         let wan = &value["wan"];
         found.relay = wan["relay"].as_str().unwrap_or_default().trim().to_string();
         found.tunnel = wan["tunnel"].as_bool() == Some(true);
@@ -198,6 +206,7 @@ impl Settings {
             "known": self.known, "guided": self.guided, "order": self.order, "monitor_order": self.monitor_order, "language": self.language,
             "theme": match self.theme { Theme::Auto => "auto", Theme::Light => "light", Theme::Dark => "dark" },
             "update": {"auto": self.auto_update, "skip": self.skip},
+            "hidden": self.hidden,
             "wan": {"relay": self.relay, "endpoints": self.endpoints, "tunnel": self.tunnel},
         });
         let temporary = path.with_extension("tmp");
@@ -206,7 +215,49 @@ impl Settings {
     }
 
     pub fn sides(&self) -> Vec<String> {
-        (0..self.count).map(side_id).collect()
+        (0..self.count)
+            .map(side_id)
+            .filter(|s| *s == self.this_pc || !self.hidden.contains(s))
+            .collect()
+    }
+
+    /// 添加一台电脑：优先恢复之前删除的空位，否则扩展数量并解除隐藏。
+    pub fn add_side(&mut self) -> String {
+        if let Some(restored) = (0..self.count).map(side_id).find(|s| self.hidden.contains(s)) {
+            self.hidden.remove(&restored);
+            return restored;
+        }
+        if self.count < 1000 {
+            self.count += 1;
+        }
+        let added = side_id(self.count - 1);
+        self.hidden.remove(&added);
+        added
+    }
+
+    /// 删除指定电脑（不能删除本机）：清理名称、远程地址、显示器配置，并在需要时收缩末尾数量。
+    pub fn remove_side(&mut self, side: &str) -> bool {
+        if side == self.this_pc || !self.sides().iter().any(|s| s == side) {
+            return false;
+        }
+        self.names.remove(side);
+        self.endpoints.remove(side);
+        self.order.retain(|s| s != side);
+        for sides in self.inputs.values_mut() {
+            sides.remove(side);
+        }
+        self.inputs.retain(|_, sides| !sides.is_empty());
+        self.hidden.insert(side.to_string());
+        // 清理末尾连续已隐藏的槽位，同时保留至少 1 台（本机）
+        while self.count > 1 {
+            let last = side_id(self.count - 1);
+            if last != self.this_pc && self.hidden.contains(&last) {
+                self.count -= 1;
+            } else {
+                break;
+            }
+        }
+        true
     }
 
     /// 按用户排好的顺序。
@@ -239,7 +290,7 @@ impl Settings {
     pub fn fit_count<'a>(&'a self, more: impl Iterator<Item = &'a String>) -> usize {
         let used = self.names.iter().filter(|(_, n)| !n.is_empty()).map(|(s, _)| s);
         let used = used.chain(self.inputs.values().flat_map(|sides| sides.keys())).chain([&self.this_pc]).chain(more);
-        used.map(|side| side.bytes().fold(0, |n, b| n * 26 + (b - b'A') as usize + 1)).max().unwrap_or(0).clamp(2, 1000)
+        used.map(|side| side.bytes().fold(0, |n, b| n * 26 + (b - b'A') as usize + 1)).max().unwrap_or(0).clamp(1, 1000)
     }
 
     pub fn targets(&self, side: &str) -> BTreeMap<String, u8> {
@@ -320,5 +371,18 @@ mod tests {
         for bad in ["null", "[1,2]", "[2,0,1]", "[\"a\",0,1]", "[0,0,1e12]", "{}"] {
             assert_eq!(clean_place(&serde_json::from_str(bad).unwrap()), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn remove_and_add_sides() {
+        let mut s = Settings { count: 3, this_pc: "A".into(), ..Default::default() };
+        assert!(!s.remove_side("A")); // 不能删除本机
+        assert!(s.remove_side("B")); // 删除中间电脑后保持 A、C
+        assert_eq!(s.sides(), vec!["A", "C"]);
+        assert!(s.remove_side("C")); // 删到只剩本机也可以
+        assert_eq!(s.sides(), vec!["A"]);
+        assert_eq!(s.count, 1);
+        assert_eq!(s.add_side(), "B");
+        assert_eq!(s.sides(), vec!["A", "B"]);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "shibaflip"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 license = "MIT"
 description = "在局域网里快速切换和操作多台电脑"

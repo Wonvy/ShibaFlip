@@ -32,6 +32,10 @@ impl Previews {
         self.local_last = None;
     }
 
+    pub fn drop_remote(&mut self, side: &str) {
+        self.remotes.remove(side);
+    }
+
     fn refresh_local(&mut self, ctx: &Context, notify: &Notify) {
         if let Some(image) = self.local_pending.lock().unwrap().take() {
             let options = TextureOptions::LINEAR;
@@ -67,6 +71,9 @@ impl Previews {
 
 enum MainAction {
     Go(String),
+    Disconnect(String),
+    Remove(String),
+    UnpairAll,
     Setup,
     Guide,
     ToggleBar,
@@ -113,8 +120,9 @@ impl App {
         }
         self.sync_main_previews(ctx);
         // 每行最多四张卡片；超过两行时可以滚动
-        let columns = self.settings.count.clamp(2, 4);
-        let rows = self.settings.count.div_ceil(columns);
+        let shown_count = self.settings.ordered().len().max(1);
+        let columns = shown_count.clamp(2, 4);
+        let rows = shown_count.div_ceil(columns);
         let card = if columns <= 3 { vec2(236.0, 174.0) } else { vec2(198.0, 150.0) };
         let height = rows.min(2) as f32 * (card.y + GAP) - GAP;
         let width = columns as f32 * (card.x + GAP) - GAP + 2.0 * MARGIN;
@@ -155,8 +163,8 @@ impl App {
                 });
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(height).auto_shrink(false).show(ui, |ui| {
-                    if let Some(side) = self.cards(ui, columns, card) {
-                        action = Some(MainAction::Go(side));
+                    if let Some(act) = self.cards(ui, columns, card) {
+                        action = Some(act);
                     }
                 });
                 ui.vertical_centered(|ui| {
@@ -181,6 +189,9 @@ impl App {
         if let Some(act) = action {
             match act {
                 MainAction::Go(side) => self.go(&side, ctx),
+                MainAction::Disconnect(side) => self.disconnect_side(&side),
+                MainAction::Remove(side) => self.remove_side(&side),
+                MainAction::UnpairAll => self.unpair_all(),
                 MainAction::Setup => self.open_setup(ctx),
                 MainAction::Guide => self.open_guide(ctx),
                 MainAction::ToggleBar => self.show_bar(!self.settings.bar_shown),
@@ -188,7 +199,7 @@ impl App {
         }
     }
 
-    fn cards(&mut self, ui: &mut Ui, columns: usize, card: egui::Vec2) -> Option<String> {
+    fn cards(&mut self, ui: &mut Ui, columns: usize, card: egui::Vec2) -> Option<MainAction> {
         let mut sides = self.settings.ordered();
         let rows = sides.len().div_ceil(columns);
         let whole = vec2(ui.available_width(), rows as f32 * (card.y + GAP) - GAP);
@@ -215,6 +226,7 @@ impl App {
             ui.painter().rect_filled(preview_rect, 9.0, Color32::from_gray(0x11));
             let lan_online = active || self.places.contains_key(&side);
             let remote_kind = self.remote_only_kind(&side);
+            let is_viewing = self.view.as_ref().is_some_and(|v| v.side == side);
             if active {
                 if let Some(tex) = &self.previews.local_tex {
                     draw_thumbnail(ui, tex, preview_rect);
@@ -296,8 +308,54 @@ impl App {
             };
             ui.painter().rect_stroke(place, radius, border, egui::StrokeKind::Inside);
 
+            // 右键菜单：支持直接连接、断开连接、打开设置、删除电脑或重置全部配对
+            let has_preview = self.previews.remotes.contains_key(&side);
+            let has_code = !self.settings.lan_code.is_empty();
+            response.context_menu(|ui| {
+                ui.set_min_width(136.0);
+                if active {
+                    if ui.button(t("连接电脑")).clicked() {
+                        chosen = Some(MainAction::Guide);
+                        ui.close();
+                    }
+                    if ui.button(t("设置")).clicked() {
+                        chosen = Some(MainAction::Setup);
+                        ui.close();
+                    }
+                    if has_code {
+                        ui.separator();
+                        if ui.button(egui::RichText::new(t("断开配对")).color(ALERT)).clicked() {
+                            chosen = Some(MainAction::UnpairAll);
+                            ui.close();
+                        }
+                    }
+                } else {
+                    if ui.button(t("连接")).clicked() {
+                        chosen = Some(MainAction::Go(side.clone()));
+                        ui.close();
+                    }
+                    if ui.add_enabled(is_viewing || has_preview, egui::Button::new(t("断开连接"))).clicked() {
+                        chosen = Some(MainAction::Disconnect(side.clone()));
+                        ui.close();
+                    }
+                    if ui.button(t("设置")).clicked() {
+                        chosen = Some(MainAction::Setup);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(egui::RichText::new(t("删除")).color(ALERT)).clicked() {
+                        chosen = Some(MainAction::Remove(side.clone()));
+                        ui.close();
+                    }
+                    if has_code && ui.button(egui::RichText::new(t("断开配对")).color(ALERT)).clicked() {
+                        chosen = Some(MainAction::UnpairAll);
+                        ui.close();
+                    }
+                }
+            });
+
             if response.clicked() {
-                chosen = Some(side);
+                chosen = Some(MainAction::Go(side));
             }
         }
         chosen
