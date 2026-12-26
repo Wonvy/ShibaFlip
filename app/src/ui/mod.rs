@@ -334,9 +334,15 @@ impl App {
         thread::spawn(move || notify(Event::Monitors(monitors.scan())));
     }
 
-    /// 眼前显示的是哪台电脑：正在看远程时是对方，否则是本机。
-    fn shown(&self) -> &str {
-        self.view.as_ref().map_or(&self.settings.this_pc, |v| &v.side)
+    /// 眼前显示的是哪台电脑：正在看远程或 RDP 窗口时是对方，否则是本机。
+    fn shown(&mut self) -> String {
+        if let Some(view) = &self.view {
+            view.side.clone()
+        } else if let Some(side) = self.rdp.active() {
+            side
+        } else {
+            self.settings.this_pc.clone()
+        }
     }
 
     /// 解析连接目标（严格局域网优先：同局域网默认 0 延迟直连；不在局域网时再回退公网地址或云中继）。
@@ -423,12 +429,14 @@ impl App {
                 self.places.keys().collect::<Vec<_>>()
             ),
         );
-        if home && self.view.is_some() {
+        if home {
             self.close_view();
+            self.rdp.hide_all();
         } else if !targets.is_empty() || (self.device.is_connected() && self.power.contains_key(side)) {
             self.close_view();
+            self.rdp.hide_all();
             self.flip(side, true);
-        } else if !home {
+        } else {
             self.look(side, ctx);
         }
     }
@@ -477,21 +485,25 @@ impl App {
         self.say(t("已断开配对"));
     }
 
-    /// 全屏或窗口显示那台电脑，并用本机键鼠操作它（支持 ShibaFlip 局域网/公网协议与 rdp:// 一键直连）。
+    /// 全屏或窗口显示那台电脑，并用本机键鼠操作它（支持 ShibaFlip 局域网/公网协议与 rdp:// 一键直连/切换隐藏）。
     fn look(&mut self, side: &str, ctx: &Context) {
         if side == self.settings.this_pc {
-            return self.close_view();
+            self.close_view();
+            self.rdp.hide_all();
+            return;
         }
-        // rdp:// 地址无需配对码，直接拉起系统 RDP 引擎（复用已保存凭据、跳过配置弹窗）
+        // rdp:// 地址无需配对码，直接拉起系统 RDP 引擎（复用已保存凭据、跳过配置弹窗；再点一次最小化隐藏）
         if let Some(target) = self.rdp_target(side)
             && !self.places.contains_key(side)
         {
+            self.close_view();
             let full = self.settings.prefers_full(side, true);
             let area = self.bar_area(ctx);
             let win_w = ((area.width as f32 * 0.72).min(1280.0) as u32).max(800);
             let win_h = ((area.height as f32 * 0.72).min(760.0) as u32).max(600);
             match self.rdp.open(side, &target, full, (win_w, win_h)) {
-                Ok(()) => self.say(tf("已打开 RDP：{}", &[&target.address])),
+                Ok(true) => self.say(tf("已打开 RDP：{}", &[&target.address])),
+                Ok(false) => self.say(""),
                 Err(err) => {
                     let text = format!("{}: {err}", self.settings.name(side));
                     self.bar.hint(&text);
@@ -500,9 +512,15 @@ impl App {
             }
             return;
         }
+        // 已打开这台电脑的窗口模式时，再次点击可一键收起隐藏
+        if self.view.as_ref().is_some_and(|v| v.side == side) {
+            self.close_view();
+            return;
+        }
         if !code::is_strong(&self.settings.lan_code) {
             return self.open_guide(ctx);
         }
+        self.rdp.hide_all();
         match self.reach(side) {
             Err(reason) => {
                 log::warn("ui", format!("look({side}) unreachable: {reason} (lan_active={}, places={:?})", self.lan.is_some(), self.places));

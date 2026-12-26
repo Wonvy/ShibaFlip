@@ -46,7 +46,7 @@ pub fn build_rdp_file(target: &RdpTarget, full: bool, size: (u32, u32)) -> Strin
         "audiomode:i:0".to_string(),
         "prompt for credentials:i:0".to_string(),
         "enablecredsspsupport:i:1".to_string(),
-        "authentication level:i:2".to_string(),
+        "authentication level:i:0".to_string(),
         "displayconnectionbar:i:1".to_string(),
         "pinconnectionbar:i:0".to_string(),
     ];
@@ -59,18 +59,46 @@ pub fn build_rdp_file(target: &RdpTarget, full: bool, size: (u32, u32)) -> Strin
 #[derive(Default)]
 pub struct Sessions {
     running: HashMap<String, Child>,
+    active: Option<String>,
 }
 
 impl Sessions {
+    pub fn active(&mut self) -> Option<String> {
+        let side = self.active.clone()?;
+        if self.is_open(&side) {
+            Some(side)
+        } else {
+            self.active = None;
+            None
+        }
+    }
+
     pub fn is_open(&mut self, side: &str) -> bool {
         let alive = self.running.get_mut(side).is_some_and(|c| matches!(c.try_wait(), Ok(None)));
         if !alive {
             self.running.remove(side);
+            if self.active.as_deref() == Some(side) {
+                self.active = None;
+            }
         }
         alive
     }
 
+    /// 最小化/隐藏正在显示的 RDP 窗口（保持后台连接不断开，下次点击秒恢复）。
+    pub fn hide_all(&mut self) {
+        #[cfg(windows)]
+        {
+            for child in self.running.values() {
+                minimize_pid(child.id());
+            }
+        }
+        self.active = None;
+    }
+
     pub fn close(&mut self, side: &str) -> bool {
+        if self.active.as_deref() == Some(side) {
+            self.active = None;
+        }
         if let Some(mut child) = self.running.remove(side) {
             let _ = child.kill();
             let _ = child.wait();
@@ -80,13 +108,26 @@ impl Sessions {
         false
     }
 
-    /// 打开或唤起该电脑的 RDP 会话。
-    pub fn open(&mut self, side: &str, target: &RdpTarget, full: bool, size: (u32, u32)) -> Result<(), String> {
+    /// 打开或唤起该电脑的 RDP 会话；如果已经处于当前显示状态则最小化隐藏（切换效果）。
+    pub fn open(&mut self, side: &str, target: &RdpTarget, full: bool, size: (u32, u32)) -> Result<bool, String> {
+        // 如果点击的就是当前正显示的 RDP 窗口，则一键最小化隐藏
+        if self.active.as_deref() == Some(side) && self.is_open(side) {
+            self.hide_all();
+            return Ok(false);
+        }
+        // 切到这台 RDP 前先最小化其他已打开的 RDP 窗口
+        #[cfg(windows)]
+        for (other, child) in &self.running {
+            if other != side {
+                minimize_pid(child.id());
+            }
+        }
         if let Some(child) = self.running.get_mut(side) {
             if matches!(child.try_wait(), Ok(None)) {
                 #[cfg(windows)]
                 focus_pid(child.id());
-                return Ok(());
+                self.active = Some(side.to_string());
+                return Ok(true);
             }
             self.running.remove(side);
         }
@@ -104,7 +145,8 @@ impl Sessions {
                 .spawn()
                 .map_err(|e| format!("mstsc.exe failed: {e}"))?;
             self.running.insert(side.to_string(), child);
-            Ok(())
+            self.active = Some(side.to_string());
+            Ok(true)
         }
 
         #[cfg(target_os = "macos")]
@@ -118,7 +160,8 @@ impl Sessions {
                 .arg(&url)
                 .spawn()
                 .map_err(|e| format!("open rdp:// failed: {e}"))?;
-            Ok(())
+            self.active = Some(side.to_string());
+            Ok(true)
         }
 
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -139,7 +182,8 @@ impl Sessions {
                 }
                 if let Ok(child) = cmd.spawn() {
                     self.running.insert(side.to_string(), child);
-                    return Ok(());
+                    self.active = Some(side.to_string());
+                    return Ok(true);
                 }
             }
             if let Ok(child) = std::process::Command::new("remmina")
@@ -148,7 +192,8 @@ impl Sessions {
                 .spawn()
             {
                 self.running.insert(side.to_string(), child);
-                return Ok(());
+                self.active = Some(side.to_string());
+                return Ok(true);
             }
             Err("No RDP client found (install freerdp or remmina)".into())
         }
@@ -159,6 +204,7 @@ impl Drop for Sessions {
     fn drop(&mut self) {
         // 退出 ShibaFlip 时不强杀用户正在用的独立 RDP 会话，只清理临时句柄
         self.running.clear();
+        self.active = None;
     }
 }
 
@@ -179,6 +225,31 @@ fn focus_pid(target_pid: u32) {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
                 return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let _ = EnumWindows(Some(callback), LPARAM(target_pid as isize));
+    }
+}
+
+#[cfg(windows)]
+fn minimize_pid(target_pid: u32) {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_MINIMIZE, ShowWindow,
+    };
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let wanted = lparam.0 as u32;
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == wanted && IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }
         }
         BOOL(1)

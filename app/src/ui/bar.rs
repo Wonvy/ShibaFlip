@@ -183,8 +183,9 @@ impl App {
             Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 64)
         };
         let off_text = if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xDC, 0x26, 0x26) };
+        let shown = self.shown();
         for (cell, side) in &cells {
-            if side == self.shown() {
+            if *side == shown {
                 continue;
             }
             let offline = !self.is_side_online(side);
@@ -200,7 +201,6 @@ impl App {
             }
         }
         // 深色/高对比滑块滑到眼前这台电脑上
-        let shown = self.shown().to_string();
         if let Some((cell, _)) = cells.iter().find(|(_, side)| *side == shown) {
             let at = *self.bar.block.get_or_insert(cell.min.to_vec2());
             let mut next = at;
@@ -217,7 +217,7 @@ impl App {
         }
         // 字母绘制：断开的显示红色，悬停时从中心平滑放大字号
         for (cell, side) in &cells {
-            let active = side == self.shown();
+            let active = *side == shown;
             let offline = !active && !self.is_side_online(side);
             let lit = ui
                 .ctx()
@@ -280,7 +280,8 @@ impl App {
         }
         if has_hovered_files {
             if let Some(side) = drag_side {
-                if side != self.shown() {
+                let shown = self.shown();
+                if side != shown {
                     let trigger = match &self.bar.file_drag {
                         Some((prev, since)) if *prev == side => since.elapsed() >= Duration::from_millis(280),
                         _ => {
@@ -385,7 +386,8 @@ impl App {
             return ctx.request_repaint_after(time - Instant::now());
         }
         self.bar.timer = None;
-        let Some(side) = side.filter(|s| s != self.shown()) else {
+        let shown = self.shown();
+        let Some(side) = side.filter(|s| *s != shown) else {
             self.bar.preview = None; // 离开了，或眼前就是它
             return;
         };
