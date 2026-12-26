@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 远程连接目标：局域网直连（最高优先级）、自定义公网/cloudflared 地址、或云中继。
 #[derive(Clone)]
@@ -53,6 +53,8 @@ impl Target {
 pub enum State {
     Connecting,
     Live,
+    /// 网络抖动中断，正在后台自动重连。
+    Reconnecting,
     /// 对方锁屏了，或没有录屏权限。
     Blocked,
     Closed,
@@ -68,6 +70,10 @@ struct Inside {
     screen: usize,
     screens: usize,
     peer_os: String,
+    cursor_shape: u8,
+    fps_window: Instant,
+    fps_frames: u32,
+    fps_value: u32,
     audio_on: Arc<AtomicBool>,
     clip: Option<Arc<clipboard::Sync>>,
     pending_drop: Option<(Vec<PathBuf>, Option<[f64; 2]>)>,
@@ -96,12 +102,12 @@ impl Remote {
 
 impl Stream {
     pub fn start(address: impl Into<Target>, code: &str, mode: &str, size: (u32, u32), fps: f64, notify: Notify) -> Self {
-        Self::start_inner(address.into(), None, code, mode, size, fps, None, false, notify)
+        Self::start_inner(address.into(), None, code, mode, size, fps, None, false, false, notify)
     }
 
-    /// 完整远程控制流：同时开启声音同步（可静音）和双向剪贴板/文件共享。
+    /// 完整远程控制流：同时开启声音同步（可静音）、IMA-ADPCM 压缩、光标同步、自动重连和双向剪贴板/文件共享。
     pub fn start_view(address: impl Into<Target>, code: &str, size: (u32, u32), fps: f64, audio: bool, notify: Notify) -> Self {
-        Self::start_inner(address.into(), None, code, "view", size, fps, Some(audio), true, notify)
+        Self::start_inner(address.into(), None, code, "view", size, fps, Some(audio), true, true, notify)
     }
 
     /// 带本机代号标识的完整远程流（跨公网中继或隧道时也能准确防互相嵌套）。
@@ -115,7 +121,7 @@ impl Stream {
         audio: bool,
         notify: Notify,
     ) -> Self {
-        Self::start_inner(target, Some(my_side.to_string()), code, "view", size, fps, Some(audio), true, notify)
+        Self::start_inner(target, Some(my_side.to_string()), code, "view", size, fps, Some(audio), true, true, notify)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -128,6 +134,7 @@ impl Stream {
         fps: f64,
         audio: Option<bool>,
         clip: bool,
+        auto_reconnect: bool,
         notify: Notify,
     ) -> Self {
         let audio_on = Arc::new(AtomicBool::new(audio.unwrap_or(false)));
@@ -141,24 +148,80 @@ impl Stream {
             screen: 0,
             screens: 1,
             peer_os: String::new(),
+            cursor_shape: 0,
+            fps_window: Instant::now(),
+            fps_frames: 0,
+            fps_value: 0,
             audio_on: audio_on.clone(),
             clip: None,
             pending_drop: None,
         }));
-        let mut first = json!({"mode": mode, "size": [size.0, size.1], "fps": fps});
-        if let Some(side) = my_side {
-            first["side"] = json!(side);
-        }
-        if let Some(on) = audio {
-            first["audio"] = json!(on);
-        }
-        if clip {
-            first["clip"] = json!(true);
-        }
-        let first = first.to_string();
+        let make_first = {
+            let mode = mode.to_string();
+            move |cur_size: (u32, u32), cur_screen: usize, audio_now: Option<bool>| -> String {
+                let mut first = json!({"mode": mode, "size": [cur_size.0, cur_size.1], "fps": fps, "cursor": mode == "view"});
+                if cur_screen > 0 {
+                    first["screen"] = json!(cur_screen);
+                }
+                if let Some(side) = &my_side {
+                    first["side"] = json!(side);
+                }
+                if let Some(on) = audio_now {
+                    first["audio"] = json!(on);
+                    first["adpcm"] = json!(true);
+                }
+                if clip {
+                    first["clip"] = json!(true);
+                }
+                first.to_string()
+            }
+        };
         let (shared, code) = (inside.clone(), code.to_string());
         thread::spawn(move || {
-            let _ = run(target, &code, &first, audio.is_some(), clip, &audio_on, &shared, &notify);
+            let mut cur_size = size;
+            let mut connected_once = false;
+            let mut attempt = 0u32;
+            loop {
+                if shared.lock().unwrap().stopped {
+                    break;
+                }
+                let cur_screen = shared.lock().unwrap().screen;
+                let audio_now = audio.map(|_| audio_on.load(Ordering::Relaxed));
+                let first = make_first(cur_size, cur_screen, audio_now);
+                let had_session = run(&target, &code, &first, audio.is_some(), clip, &audio_on, &shared, &notify);
+                if had_session {
+                    connected_once = true;
+                    attempt = 0;
+                    let sz = shared.lock().unwrap().size;
+                    if sz.0 > 0 && sz.1 > 0 {
+                        cur_size = (sz.0 as u32, sz.1 as u32);
+                    }
+                }
+                if !auto_reconnect || !connected_once || shared.lock().unwrap().stopped {
+                    break;
+                }
+                attempt += 1;
+                if attempt > 5 {
+                    log::warn("viewer", "auto-reconnect gave up after 5 attempts");
+                    break;
+                }
+                {
+                    let mut inside = shared.lock().unwrap();
+                    inside.state = State::Reconnecting;
+                    inside.outlet = None;
+                    inside.clip = None;
+                }
+                notify(Event::Redraw);
+                let wait_ms = (attempt as u64 * 1000).min(5000);
+                log::info("viewer", format!("connection dropped, auto-reconnecting in {wait_ms}ms (attempt {attempt}/5)"));
+                let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                while Instant::now() < deadline {
+                    if shared.lock().unwrap().stopped {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(80));
+                }
+            }
             let mut inside = shared.lock().unwrap();
             (inside.state, inside.outlet, inside.clip) = (State::Closed, None, None);
             drop(inside);
@@ -188,6 +251,13 @@ impl Stream {
         }
     }
 
+    /// 取消当前正在进行的文件上传或接收。
+    pub fn cancel_transfer(&self) {
+        if let Some(clip) = &self.0.lock().unwrap().clip {
+            clip.cancel_transfer();
+        }
+    }
+
     pub fn state(&self) -> State {
         self.0.lock().unwrap().state
     }
@@ -201,6 +271,17 @@ impl Stream {
     /// 对方主机汇报的操作系统（如 "windows"、"macos"、"linux"）。
     pub fn peer_os(&self) -> String {
         self.0.lock().unwrap().peer_os.clone()
+    }
+
+    /// 对方当前鼠标光标形态代号。
+    pub fn cursor_shape(&self) -> u8 {
+        self.0.lock().unwrap().cursor_shape
+    }
+
+    /// 过去 1 秒接收到的实时帧率（FPS）。
+    pub fn fps(&self) -> u32 {
+        let inside = self.0.lock().unwrap();
+        if inside.fps_window.elapsed() > Duration::from_secs(2) { 0 } else { inside.fps_value }
     }
 
     pub fn remote(&self) -> Remote {
@@ -267,7 +348,7 @@ fn connect_target(target: &Target, code: &str, limit: usize) -> io::Result<(Outl
 
 #[allow(clippy::too_many_arguments)]
 fn run(
-    target: Target,
+    target: &Target,
     code: &str,
     first: &str,
     with_audio: bool,
@@ -275,14 +356,14 @@ fn run(
     audio_on: &AtomicBool,
     shared: &Mutex<Inside>,
     notify: &Notify,
-) -> Option<()> {
+) -> bool {
     let label = target.describe();
     log::info("viewer", format!("connecting via {label}"));
-    let (outlet, mut inlet) = match connect_target(&target, code, 64 << 20) {
+    let (outlet, mut inlet) = match connect_target(target, code, 64 << 20) {
         Ok(pair) => pair,
         Err(err) => {
             log::warn("viewer", format!("connect via {label} failed: {err}"));
-            return None;
+            return false;
         }
     };
     log::info("viewer", format!("connected via {label}"));
@@ -294,12 +375,19 @@ fn run(
     });
     let clip = with_clip.then(|| {
         let n = notify.clone();
-        Arc::new(clipboard::Sync::start(outlet.clone(), true, Arc::new(move |msg| n(Event::Toast(msg))), None))
+        let np = notify.clone();
+        Arc::new(clipboard::Sync::start(
+            outlet.clone(),
+            true,
+            Arc::new(move |msg| n(Event::Toast(msg))),
+            Arc::new(move |prog| np(Event::Transfer(prog))),
+            None,
+        ))
     });
     let queued_drop = {
         let mut inside = shared.lock().unwrap();
         if inside.stopped {
-            return None;
+            return false;
         }
         inside.outlet = Some(outlet);
         inside.clip = clip.clone();
@@ -308,11 +396,13 @@ fn run(
     if let (Some((paths, drop_at)), Some(c)) = (queued_drop, &clip) {
         c.send_files(paths, drop_at);
     }
+    let mut got_traffic = false;
     loop {
-        let (kind, payload) = inlet.receive().ok()?;
+        let Ok((kind, payload)) = inlet.receive() else { return got_traffic };
+        got_traffic = true;
         match kind {
             b'F' => {
-                let (width, height, patches) = expand(&payload)?;
+                let Some((width, height, patches)) = expand(&payload) else { return got_traffic };
                 let mut inside = shared.lock().unwrap();
                 if inside.size != (width, height) {
                     inside.size = (width, height);
@@ -320,14 +410,28 @@ fn run(
                 }
                 inside.patches.extend(patches);
                 inside.frames += 1;
+                inside.fps_frames += 1;
+                let elapsed = inside.fps_window.elapsed();
+                if elapsed >= Duration::from_secs(1) {
+                    inside.fps_value = (inside.fps_frames as f64 / elapsed.as_secs_f64()).round() as u32;
+                    inside.fps_frames = 0;
+                    inside.fps_window = Instant::now();
+                }
                 inside.state = State::Live;
             }
-            b'S' => {
+            b'S' | b'U' => {
                 if let Some(player) = &player {
                     let muted = !audio_on.load(Ordering::Relaxed);
                     player.set_muted(muted);
                     if !muted {
-                        player.push(&payload);
+                        if kind == b'U' {
+                            let pcm = audio::adpcm_decode(&payload);
+                            if !pcm.is_empty() {
+                                player.push(&pcm);
+                            }
+                        } else {
+                            player.push(&payload);
+                        }
                     }
                 }
                 continue;
@@ -339,13 +443,15 @@ fn run(
                 continue;
             }
             b'J' => {
-                let message: Value = serde_json::from_slice(&payload).ok()?;
+                let Ok(message) = serde_json::from_slice::<Value>(&payload) else { return got_traffic };
                 let mut inside = shared.lock().unwrap();
                 if message["blocked"] == true {
                     inside.state = State::Blocked;
-                } else {
-                    inside.screen = message["screen"].as_u64()? as usize;
-                    inside.screens = message["screens"].as_u64()? as usize;
+                } else if let Some(cursor) = message["cursor"].as_u64() {
+                    inside.cursor_shape = cursor as u8;
+                } else if let (Some(screen), Some(screens)) = (message["screen"].as_u64(), message["screens"].as_u64()) {
+                    inside.screen = screen as usize;
+                    inside.screens = screens as usize;
                     if let Some(os) = message["os"].as_str() {
                         inside.peer_os = os.to_string();
                     }
@@ -496,5 +602,22 @@ mod tests {
         assert_eq!(stream.state(), State::Live);
         drop(setup.host);
         wait(|| (stream.state() == State::Closed).then_some(()));
+    }
+
+    #[test]
+    fn auto_reconnects_after_host_restart() {
+        let code = crate::code::generate();
+        let desktop = Arc::new(FakeDesktop::default());
+        let host = Host::start(&code, desktop.clone(), Arc::new(|_| ()), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], host.port()));
+        let stream = Stream::start_view(addr, &code, (640, 360), 30.0, false, Arc::new(|_| ()));
+        wait(|| stream.take());
+        assert_eq!(stream.state(), State::Live);
+        // 模拟网络/主机短暂重启
+        drop(host);
+        wait(|| (stream.state() == State::Reconnecting).then_some(()));
+        let _host2 = Host::start(&code, desktop, Arc::new(|_| ()), addr).unwrap();
+        wait(|| (stream.state() == State::Live).then_some(()));
+        wait(|| stream.take());
     }
 }

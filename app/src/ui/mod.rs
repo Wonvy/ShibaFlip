@@ -14,10 +14,10 @@ use shibaflip::keyboard;
 use shibaflip::lan::{Info, Lan, Peer};
 use shibaflip::lang::{self, t, tf};
 use shibaflip::monitors::{Monitor, Monitors, SystemMonitors};
-use shibaflip::settings::{Settings, Theme};
+use shibaflip::settings::{Settings, ShortcutMod, Theme};
 use shibaflip::switcher::{Hands, flip};
 use shibaflip::viewer::{Stream, Target};
-use shibaflip::{Event, Notify, Shortcut, code, control, desktop, host, link, log, rdp, relay, tunnel};
+use shibaflip::{Event, Notify, Shortcut, autostart, clipboard, code, control, desktop, host, link, log, rdp, relay, tray, tunnel};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -92,6 +92,13 @@ struct App {
     tunnel_state: tunnel::TunnelState,
     #[cfg(any(windows, target_os = "macos"))]
     hook: keyboard::Hook,
+    #[cfg(any(windows, target_os = "macos"))]
+    shortcuts: keyboard::Shortcuts,
+    _tray: tray::Tray,
+    rdp_probe: rdp::Probe,
+    rdp_online: BTreeMap<String, bool>,
+    transfer: Option<clipboard::TransferProgress>,
+    autostart: bool,
     /// 盒子上各台电脑有没有电。
     power: BTreeMap<String, bool>,
     /// 局域网里的其他电脑。
@@ -160,14 +167,31 @@ impl App {
             })
             .collect();
         log::info("net", format!("ipv4 interfaces: [{}]", ifaces.join(", ")));
+        let initial_mod = settings.shortcut_mod;
         #[cfg(any(windows, target_os = "macos"))]
-        keyboard::start_shortcuts(notify.clone());
+        let shortcuts = keyboard::start_shortcuts(notify.clone(), initial_mod);
+        #[cfg(any(windows, target_os = "macos"))]
+        let hook = {
+            let h = keyboard::Hook::start(notify.clone());
+            h.set_shortcut_mod(initial_mod);
+            h
+        };
+        let _ = initial_mod;
+        let _tray = tray::Tray::start(notify.clone());
+        let rdp_probe = rdp::Probe::start(notify.clone());
         let mut app = Self {
             main_open: !settings.bar_shown,
             device: Arc::new(Device::start(notify.clone())),
             monitors: Arc::new(SystemMonitors),
             #[cfg(any(windows, target_os = "macos"))]
-            hook: keyboard::Hook::start(notify.clone()),
+            hook,
+            #[cfg(any(windows, target_os = "macos"))]
+            shortcuts,
+            _tray,
+            rdp_probe,
+            rdp_online: BTreeMap::new(),
+            transfer: None,
+            autostart: autostart::is_enabled(),
             settings,
             path,
             events,
@@ -222,9 +246,33 @@ impl App {
     }
 
     fn save(&mut self) {
+        self.sync_rdp_probe();
         if let Err(error) = self.settings.save(&self.path) {
             self.say(tf("设置保存失败：{}", &[&error]));
         }
+    }
+
+    fn sync_rdp_probe(&self) {
+        let mut map = BTreeMap::new();
+        for (side, raw) in &self.settings.endpoints {
+            if *side != self.settings.this_pc
+                && !self.settings.hidden.contains(side)
+                && let Some(target) = rdp::parse(raw)
+            {
+                map.insert(side.clone(), target.address);
+            }
+        }
+        self.rdp_probe.set_targets(map);
+    }
+
+    fn set_shortcut_mod(&mut self, mods: ShortcutMod) {
+        self.settings.shortcut_mod = mods;
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.hook.set_shortcut_mod(mods);
+            self.shortcuts.set_mod(mods);
+        }
+        self.save();
     }
 
     fn start_lan(&mut self) {
@@ -242,6 +290,7 @@ impl App {
         }
         self.host = None; // 先放开端口
         self.places.clear();
+        self.sync_rdp_probe();
         let pair_code = self.settings.lan_code.clone();
         log::info(
             "app",
@@ -393,7 +442,10 @@ impl App {
         if self.relay_peers.get(side).is_some_and(|p| p.remote) {
             return true;
         }
-        if self.settings.endpoints.get(side).is_some_and(|s| !s.trim().is_empty()) {
+        if let Some(raw) = self.settings.endpoints.get(side).filter(|s| !s.trim().is_empty()) {
+            if rdp::parse(raw).is_some() {
+                return self.rdp_online.get(side).copied().unwrap_or(true);
+            }
             return true;
         }
         if !self.settings.targets(side).is_empty() {
@@ -592,6 +644,19 @@ impl App {
         match event {
             Event::Redraw => {}
             Event::Toast(text) => self.toast(text),
+            Event::RdpStatus(map) => self.rdp_online = map,
+            Event::Transfer(prog) => {
+                self.transfer = prog.active.then_some(prog);
+            }
+            Event::Tray(action) => match action {
+                tray::TrayAction::ShowMain => self.show_main(ctx),
+                tray::TrayAction::ToggleBar => self.show_bar(!self.settings.bar_shown),
+                tray::TrayAction::OpenSetup => self.open_setup(ctx),
+                tray::TrayAction::Quit => {
+                    self.close_view();
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Close);
+                }
+            },
             Event::Flip(side) => self.flip(&side, true),
             Event::LanFlip(side) => self.flip(&side, false),
             Event::Show => self.show_main(ctx),

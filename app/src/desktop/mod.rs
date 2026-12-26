@@ -11,11 +11,27 @@ pub mod mac;
 #[cfg(windows)]
 pub mod windows;
 
+/// 跨平台光标形态代号（与 egui::CursorIcon 一一对应）。
+pub const CURSOR_DEFAULT: u8 = 0;
+pub const CURSOR_TEXT: u8 = 1;
+pub const CURSOR_HAND: u8 = 2;
+pub const CURSOR_EW: u8 = 3;
+pub const CURSOR_NS: u8 = 4;
+pub const CURSOR_NWSE: u8 = 5;
+pub const CURSOR_NESW: u8 = 6;
+pub const CURSOR_ALL: u8 = 7;
+pub const CURSOR_WAIT: u8 = 8;
+pub const CURSOR_NO: u8 = 9;
+
 pub trait Desktop: Send + Sync {
     fn screens(&self) -> Vec<Area>;
     /// 在哪个线程创建，就只在哪个线程用。fast 是远程操作用的，否则是小画面。
     fn grabber(&self, fast: bool) -> Box<dyn Grabber>;
     fn injector(&self) -> Box<dyn Injector>;
+    /// 当前系统鼠标指针形态（用于远程端同步光标形状）。
+    fn cursor_shape(&self) -> u8 {
+        CURSOR_DEFAULT
+    }
 }
 
 pub trait Grabber {

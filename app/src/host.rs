@@ -99,16 +99,26 @@ impl Session {
         !self.outlet.is_closed()
     }
 
-    fn stream(&self, desktop: &dyn Desktop, fast: bool) {
+    fn stream(&self, desktop: &dyn Desktop, fast: bool, send_cursor: bool) {
         let (mut grabber, mut compressor) = (desktop.grabber(fast), Compressor::default());
         let (mut version, mut announced, mut blocked) = (0, None, false);
         let (mut areas, mut checked) = (vec![], Instant::now());
+        let mut last_cursor: Option<u8> = None;
+        let mut cursor_checked = Instant::now();
         while self.take_credit() {
             loop {
                 if self.outlet.is_closed() {
                     return;
                 }
                 let started = Instant::now();
+                if send_cursor && cursor_checked.elapsed() >= Duration::from_millis(40) {
+                    cursor_checked = started;
+                    let shape = desktop.cursor_shape();
+                    if last_cursor != Some(shape) {
+                        last_cursor = Some(shape);
+                        self.outlet.send(b'J', json!({"cursor": shape}).to_string().as_bytes());
+                    }
+                }
                 if areas.is_empty() || checked.elapsed() > Duration::from_secs(2) {
                     (areas, checked) = (desktop.screens(), started); // 对方可能改了分辨率或插拔显示器
                 }
@@ -201,10 +211,15 @@ impl Shared {
         let Ok(first) = serde_json::from_slice::<Value>(&first) else { return };
         let operator = first["mode"] == "view"; // 其他的只能看小画面
         let want_audio = operator && first["audio"].as_bool() == Some(true);
+        let want_adpcm = operator && first["adpcm"].as_bool() == Some(true);
+        let want_cursor = operator && first["cursor"].as_bool() == Some(true);
         let want_clip = operator && first["clip"].as_bool() == Some(true);
         log::info(
             "host",
-            format!("session opened from {peer} (mode={}, audio={want_audio}, clip={want_clip})", if operator { "view" } else { "peek" }),
+            format!(
+                "session opened from {peer} (mode={}, audio={want_audio}, adpcm={want_adpcm}, cursor={want_cursor}, clip={want_clip})",
+                if operator { "view" } else { "peek" }
+            ),
         );
         let session = Arc::new(Session {
             outlet: outlet.clone(),
@@ -232,7 +247,12 @@ impl Shared {
             let flag = audio_enabled.clone();
             Some(audio::Capturer::start(move |pcm| {
                 if flag.load(Ordering::Relaxed) && !out.is_closed() {
-                    out.send(b'S', pcm);
+                    if want_adpcm {
+                        let compressed = audio::adpcm_encode(pcm);
+                        out.send(b'U', &compressed);
+                    } else {
+                        out.send(b'S', pcm);
+                    }
                 }
             }))
         } else {
@@ -240,6 +260,7 @@ impl Shared {
         };
         let clip = want_clip.then(|| {
             let notify = self.notify.clone();
+            let prog_notify = self.notify.clone();
             let drop_session = session.clone();
             let drop_desktop = self.desktop.clone();
             let on_drop = Arc::new(move |at: [f64; 2]| {
@@ -273,10 +294,16 @@ impl Shared {
                     inj.key(modifier, false);
                 });
             });
-            clipboard::Sync::start(outlet.clone(), false, Arc::new(move |msg| notify(Event::Toast(msg))), Some(on_drop))
+            clipboard::Sync::start(
+                outlet.clone(),
+                false,
+                Arc::new(move |msg| notify(Event::Toast(msg))),
+                Arc::new(move |prog| prog_notify(Event::Transfer(prog))),
+                Some(on_drop),
+            )
         });
         let (streamer, desktop) = (session.clone(), self.desktop.clone());
-        let thread = thread::spawn(move || streamer.stream(&*desktop, operator));
+        let thread = thread::spawn(move || streamer.stream(&*desktop, operator, want_cursor));
         let mut input = self.desktop.injector();
         while self.handle(&session, &mut inlet, &mut *input, operator, &audio_enabled, clip.as_ref()).is_some() {}
         drop(clip);

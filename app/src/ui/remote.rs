@@ -1,11 +1,40 @@
 //! 远程窗口：显示对方的画面，并把键鼠操作送过去。
 use super::*;
-use eframe::egui::{Align2, Event as Input, PointerButton, Rect, Sense, TextureHandle, TextureOptions, ViewportCommand, pos2};
+use eframe::egui::{Align2, CursorIcon, Event as Input, PointerButton, Rect, Sense, TextureHandle, TextureOptions, ViewportCommand, pos2};
 use serde_json::json;
+use shibaflip::clipboard::{TransferDir, TransferProgress};
+use shibaflip::desktop::{
+    CURSOR_ALL, CURSOR_EW, CURSOR_HAND, CURSOR_NESW, CURSOR_NO, CURSOR_NS, CURSOR_NWSE, CURSOR_TEXT, CURSOR_WAIT,
+};
 use shibaflip::geometry::wanted;
 use shibaflip::viewer::State;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
+
+fn cursor_icon(shape: u8) -> CursorIcon {
+    match shape {
+        CURSOR_TEXT => CursorIcon::Text,
+        CURSOR_HAND => CursorIcon::PointingHand,
+        CURSOR_EW => CursorIcon::ResizeHorizontal,
+        CURSOR_NS => CursorIcon::ResizeVertical,
+        CURSOR_NWSE => CursorIcon::ResizeNwSe,
+        CURSOR_NESW => CursorIcon::ResizeNeSw,
+        CURSOR_ALL => CursorIcon::Move,
+        CURSOR_WAIT => CursorIcon::Wait,
+        CURSOR_NO => CursorIcon::NotAllowed,
+        _ => CursorIcon::Default,
+    }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 pub const NO_PICTURE: &str = "对方锁屏了，或没有录屏权限";
 
@@ -301,6 +330,15 @@ impl App {
             builder = builder.with_fullscreen(view.full);
         }
         let mut keep = true;
+        let mut toggle_full = false;
+        let mut toggle_audio = false;
+        let mut switch_screen = false;
+        let mut cancel_xfer = false;
+        let peer_name = self.settings.name(&view.side);
+        let audio_on = self.settings.audio;
+        let shortcut_mod = self.settings.shortcut_mod;
+        let local_screens = desktop::screens().len();
+        let active_transfer: Option<TransferProgress> = self.transfer.clone().filter(|t| t.active && t.total_bytes > 0);
         ctx.show_viewport_immediate(id(), builder, |ui, _| {
             let ctx = ui.ctx().clone();
             if !view.protected {
@@ -385,11 +423,12 @@ impl App {
                 log::info("ui", format!("files dropped onto remote view {} ({} item(s), at={drop_at:?})", view.side, dropped_paths.len()));
                 view.stream.drop_files(dropped_paths, drop_at);
             }
-            let text = match view.stream.state() {
+            let stream_state = view.stream.state();
+            let text = match stream_state {
                 State::Connecting if view.via_wan => t("通过远程通道连接中…"),
                 State::Connecting => t("正在连接…"),
                 State::Blocked => t(NO_PICTURE),
-                State::Live => "",
+                State::Live | State::Reconnecting => "",
                 State::Closed => {
                     keep = false;
                     ""
@@ -398,16 +437,39 @@ impl App {
             if !text.is_empty() {
                 ui.painter().text(window.center(), Align2::CENTER_CENTER, text, FontId::proportional(15.0), Color32::from_gray(0x99));
             }
+            let mut over_overlay = false;
+            // 断线自动重连遮罩胶囊：保留最后一帧画面，同时允许随时点断开
+            if stream_state == State::Reconnecting {
+                let box_rect = Rect::from_center_size(window.center(), vec2(270.0, 44.0));
+                ui.painter().rect_filled(box_rect, 12.0, Color32::from_rgba_unmultiplied(18, 18, 22, 225));
+                ui.painter().rect_stroke(box_rect, 12.0, (1.0, Color32::from_white_alpha(38)), egui::StrokeKind::Inside);
+                let mut ui_box = ui.new_child(egui::UiBuilder::new().max_rect(box_rect.shrink2(vec2(14.0, 6.0))));
+                ui_box.horizontal_centered(|ui| {
+                    ui.label(egui::RichText::new(t("正在自动重连…")).size(13.0).color(Color32::WHITE));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(egui::RichText::new(t("断开连接")).size(12.0).color(Color32::from_rgb(0xFC, 0xA5, 0xA5)))
+                            .fill(Color32::from_white_alpha(20))
+                            .corner_radius(6.0);
+                        if ui.add(btn).clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+                over_overlay = true;
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
             // 对方有多块显示器时，在右上角提供极简悬浮切屏小条（不抢焦点）
             let (cur_screen, screen_count) = view.stream.screen();
-            let mut clicked_switcher = false;
             if screen_count > 1 && text.is_empty() {
                 let pill_w = screen_count as f32 * 26.0 + 8.0;
                 let pill_rect = Rect::from_min_size(pos2(window.max.x - pill_w - 14.0, window.min.y + 12.0), vec2(pill_w, 24.0));
+                if ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| pill_rect.contains(p)) {
+                    over_overlay = true;
+                }
                 ui.painter().rect_filled(pill_rect, 12.0, Color32::from_black_alpha(150));
                 for idx in 0..screen_count {
                     let btn = Rect::from_min_size(pos2(pill_rect.min.x + 4.0 + idx as f32 * 26.0, pill_rect.min.y + 3.0), vec2(24.0, 18.0));
-                    let resp = ui.interact(btn, ui.scope_id().with(("disp", idx)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let resp = ui.interact(btn, ui.scope_id().with(("disp", idx)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                     let active = idx == cur_screen;
                     if active {
                         ui.painter().rect_filled(btn, 9.0, Color32::WHITE);
@@ -422,7 +484,7 @@ impl App {
                         if active { Color32::from_gray(0x1A) } else { Color32::WHITE },
                     );
                     if resp.clicked() {
-                        clicked_switcher = true;
+                        over_overlay = true;
                         if idx != cur_screen {
                             view.stream.remote().send(json!({"screen": idx}));
                             view.notice = Some((tf("屏幕 {} / {}", &[&(idx + 1), &screen_count]), Instant::now() + Duration::from_secs(2)));
@@ -431,11 +493,112 @@ impl App {
                     }
                 }
             }
+            // 顶部极简悬停控制条：鼠标靠近远程窗口顶部边缘时柔和淡出（全屏/窗口、声音、切屏、断开）
+            let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
+            let near_top = stream_state == State::Live
+                && !file_hover
+                && pointer_pos.is_some_and(|p| {
+                    p.y <= window.min.y + 52.0 && (p.x - window.center().x).abs() <= 210.0
+                });
+            let bar_alpha = ctx.animate_bool_with_time_and_easing(
+                egui::Id::unique(("remote-top-bar", &view.side)),
+                near_top,
+                0.15,
+                egui::emath::easing::cubic_out,
+            );
+            if bar_alpha > 0.02 {
+                let has_multi = screen_count > 1 || local_screens > 1;
+                let pill_w = if has_multi { 340.0 } else { 286.0 };
+                let pill_h = 30.0;
+                let top_y = window.min.y + 8.0 - (1.0 - bar_alpha) * 10.0;
+                let pill_rect = Rect::from_center_size(pos2(window.center().x, top_y + pill_h * 0.5), vec2(pill_w, pill_h));
+                if pointer_pos.is_some_and(|p| pill_rect.expand(4.0).contains(p)) {
+                    over_overlay = true;
+                }
+                ui.painter().rect_filled(pill_rect, 15.0, Color32::from_rgba_unmultiplied(20, 20, 24, (215.0 * bar_alpha) as u8));
+                ui.painter().rect_stroke(pill_rect, 15.0, (1.0, Color32::from_white_alpha((36.0 * bar_alpha) as u8)), egui::StrokeKind::Inside);
+                let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(pill_rect.shrink2(vec2(10.0, 3.0))));
+                tb.set_opacity(bar_alpha);
+                tb.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let fps = view.stream.fps();
+                    let label = if fps > 0 { format!("{peer_name} · {fps}fps") } else { peer_name.clone() };
+                    ui.add(egui::Label::new(egui::RichText::new(label).size(11.5).color(Color32::from_gray(0xD8))).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let pill_btn = |ui: &mut Ui, text: &str, col: Color32| {
+                            ui.add(
+                                egui::Button::new(egui::RichText::new(text).size(11.5).color(col))
+                                    .fill(Color32::from_white_alpha(22))
+                                    .corner_radius(10.0)
+                                    .min_size(vec2(0.0, 22.0)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                        };
+                        if pill_btn(ui, t("断开"), Color32::from_rgb(0xFC, 0xA5, 0xA5)).clicked() {
+                            keep = false;
+                            over_overlay = true;
+                        }
+                        if has_multi && pill_btn(ui, t("切屏"), Color32::WHITE).clicked() {
+                            switch_screen = true;
+                            over_overlay = true;
+                        }
+                        if pill_btn(ui, if audio_on { t("声音") } else { t("静音") }, if audio_on { Color32::WHITE } else { Color32::from_gray(0x9A) }).clicked() {
+                            toggle_audio = true;
+                            over_overlay = true;
+                        }
+                        if pill_btn(ui, if view.full { t("窗口") } else { t("全屏") }, Color32::WHITE).clicked() {
+                            toggle_full = true;
+                            over_overlay = true;
+                        }
+                    });
+                });
+            }
+            // 大文件同步/拖拽进度卡片（右下角，带取消按钮）
+            if let Some(xfer) = &active_transfer {
+                let card = Rect::from_min_size(pos2(window.max.x - 252.0, window.max.y - 68.0), vec2(236.0, 52.0));
+                if pointer_pos.is_some_and(|p| card.contains(p)) {
+                    over_overlay = true;
+                }
+                ui.painter().rect_filled(card, 10.0, Color32::from_rgba_unmultiplied(20, 20, 24, 225));
+                ui.painter().rect_stroke(card, 10.0, (1.0, Color32::from_white_alpha(36)), egui::StrokeKind::Inside);
+                let mut pb = ui.new_child(egui::UiBuilder::new().max_rect(card.shrink2(vec2(10.0, 7.0))));
+                pb.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        let title = match xfer.dir {
+                            TransferDir::Sending => tf("正在同步 {} 个文件…", &[&xfer.files]),
+                            TransferDir::Receiving => tf("正在接收 {} 个文件…", &[&xfer.files]),
+                        };
+                        ui.add(egui::Label::new(egui::RichText::new(title).size(11.5).color(Color32::WHITE)).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let cancel = egui::Button::new(egui::RichText::new(t("取消")).size(11.0).color(Color32::from_rgb(0xFC, 0xA5, 0xA5)))
+                                .frame_when_inactive(false)
+                                .min_size(vec2(0.0, 18.0));
+                            if ui.add(cancel).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                cancel_xfer = true;
+                                over_overlay = true;
+                            }
+                        });
+                    });
+                    let frac = (xfer.done_bytes as f32 / xfer.total_bytes.max(1) as f32).clamp(0.0, 1.0);
+                    let bar_rect = ui.allocate_space(vec2(ui.available_width(), 5.0)).1;
+                    ui.painter().rect_filled(bar_rect, 2.5, Color32::from_white_alpha(32));
+                    let fill_rect = Rect::from_min_size(bar_rect.min, vec2(bar_rect.width() * frac, bar_rect.height()));
+                    ui.painter().rect_filled(fill_rect, 2.5, Color32::from_rgb(0x38, 0xBD, 0xF8));
+                    ui.label(
+                        egui::RichText::new(format!("{} / {}", fmt_bytes(xfer.done_bytes), fmt_bytes(xfer.total_bytes)))
+                            .size(10.0)
+                            .color(Color32::from_gray(0xA0)),
+                    );
+                });
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
             // 刚进来时告诉用户怎么回去
             let left = 5.0 - view.since.elapsed().as_secs_f32();
             if left > 0.0 && text.is_empty() {
                 let number = self.settings.ordered().iter().position(|s| *s == self.settings.this_pc).map_or(1, |n| n + 1);
-                let words = tf("回到本机：点悬浮条上的 {}，或按 {}", &[&self.settings.this_pc, &keyboard::label(&number.to_string())]);
+                let words = tf("回到本机：点悬浮条上的 {}，或按 {}", &[&self.settings.this_pc, &keyboard::label(shortcut_mod, &number.to_string())]);
                 let strength = left.min(1.0);
                 let words = ui.painter().layout_no_wrap(words, FontId::proportional(14.0), Color32::WHITE.gamma_multiply(strength));
                 let place = Align2::CENTER_BOTTOM.anchor_size(window.center_bottom() - vec2(0.0, 40.0), words.size());
@@ -449,7 +612,7 @@ impl App {
                 if remain > 0.0 {
                     let strength = (remain * 2.0).min(1.0);
                     let galley = ui.painter().layout_no_wrap(words.clone(), FontId::proportional(14.0), Color32::WHITE.gamma_multiply(strength));
-                    let spot = Align2::CENTER_TOP.anchor_size(window.center_top() + vec2(0.0, 36.0), galley.size());
+                    let spot = Align2::CENTER_TOP.anchor_size(window.center_top() + vec2(0.0, 46.0), galley.size());
                     ui.painter().rect_filled(spot.expand2(vec2(16.0, 8.0)), 10.0, Color32::from_black_alpha((190.0 * strength) as u8));
                     ui.painter().galley(spot.min, galley, Color32::WHITE);
                     ctx.request_repaint_after(Duration::from_millis(if remain > 0.5 { 120 } else { 30 }));
@@ -472,7 +635,10 @@ impl App {
             }
             let (focused, closing) = ctx.input(|i| (i.viewport().focused == Some(true), i.viewport().close_requested()));
             keep &= !closing;
-            if let (Some(place), true) = (place, focused && !clicked_switcher && !file_hover) {
+            if let (Some(place), true) = (place, focused && !over_overlay && !file_hover) {
+                if stream_state == State::Live {
+                    ctx.set_cursor_icon(cursor_icon(view.stream.cursor_shape()));
+                }
                 view.mouse(&ctx, place);
             }
             if focused != view.captured {
@@ -483,12 +649,26 @@ impl App {
                 }
             }
         });
+        if cancel_xfer {
+            view.stream.cancel_transfer();
+            self.transfer = None;
+        }
         if view.stream.state() == State::Closed {
             let text = tf("{}：远程画面已断开", &[&self.settings.name(&view.side)]);
             self.bar.hint(&text);
             self.say(text);
         }
         self.view = Some(view);
+        if toggle_full {
+            let next = !self.is_view_full();
+            self.set_full(next);
+        }
+        if toggle_audio {
+            self.set_audio(!self.settings.audio);
+        }
+        if switch_screen {
+            self.next_screen(ctx);
+        }
         if !keep {
             self.close_view();
             ctx.request_repaint();

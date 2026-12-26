@@ -1,13 +1,16 @@
-//! 看远程画面时接管键盘，让 Alt+Tab、Win 键等也发给对方；以及平时的全局快捷键。
+//! 看远程画面时接管键盘，让 Alt+Tab、Win 键等也发给对方；以及可自定义的全局快捷键。
 use crate::Shortcut;
+use crate::settings::ShortcutMod;
 use std::collections::BTreeSet;
 
 const CTRL: [u8; 3] = [0x11, 0xA2, 0xA3];
 const ALT: [u8; 3] = [0x12, 0xA4, 0xA5];
+const SHIFT: [u8; 3] = [0x10, 0xA0, 0xA1];
+const SUPER: [u8; 2] = [0x5B, 0x5C];
 
 /// 快捷键的叫法。
-pub fn label(key: &str) -> String {
-    if cfg!(target_os = "macos") { format!("⌃⌥{key}") } else { format!("Ctrl+Alt+{key}") }
+pub fn label(mods: ShortcutMod, key: &str) -> String {
+    format!("{}{key}", mods.prefix())
 }
 
 #[derive(Debug, PartialEq)]
@@ -25,6 +28,7 @@ pub enum Route {
 #[derive(Default)]
 pub struct KeyFilter {
     active: bool,
+    shortcut_mod: ShortcutMod,
     down: BTreeSet<u8>,
     eaten: BTreeSet<u8>,
     modifiers: BTreeSet<u8>,
@@ -38,10 +42,24 @@ impl KeyFilter {
         }
     }
 
+    pub fn set_shortcut_mod(&mut self, mods: ShortcutMod) {
+        self.shortcut_mod = mods;
+    }
+
+    fn chord_held(&self) -> bool {
+        let held = |keys: &[u8]| keys.iter().any(|k| self.modifiers.contains(k));
+        match self.shortcut_mod {
+            ShortcutMod::CtrlAlt => held(&CTRL) && held(&ALT),
+            ShortcutMod::CtrlShift => held(&CTRL) && held(&SHIFT),
+            ShortcutMod::AltShift => held(&ALT) && held(&SHIFT),
+            ShortcutMod::SuperAlt => held(&SUPER) && held(&ALT),
+        }
+    }
+
     pub fn route(&mut self, key: u8, down: bool) -> Route {
-        let modifier = CTRL.contains(&key) || ALT.contains(&key);
+        let modifier = CTRL.contains(&key) || ALT.contains(&key) || SHIFT.contains(&key) || SUPER.contains(&key);
         if modifier && down {
-            self.modifiers.insert(key); // 一直记着，按住 Ctrl+Alt 连续换数字也有效
+            self.modifiers.insert(key); // 一直记着，按住修饰键连续换数字也有效
         } else if modifier {
             self.modifiers.remove(&key);
         }
@@ -54,8 +72,7 @@ impl KeyFilter {
         if !self.active {
             return Route::Local;
         }
-        let held = |keys: &[u8]| keys.iter().any(|k| self.modifiers.contains(k));
-        if down && !self.down.contains(&key) && held(&CTRL) && held(&ALT) {
+        if down && !self.down.contains(&key) && self.chord_held() {
             let shortcut = match key {
                 0x30..=0x39 => Some(Shortcut::Number(key - 0x30)),
                 0x0D => Some(Shortcut::Full),
@@ -77,9 +94,9 @@ impl KeyFilter {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{Hook, start_shortcuts};
+pub use mac::{Hook, Shortcuts, start_shortcuts};
 #[cfg(windows)]
-pub use hook::{Hook, start_shortcuts};
+pub use hook::{Hook, Shortcuts, start_shortcuts};
 
 #[cfg(windows)]
 mod hook {
@@ -90,8 +107,43 @@ mod hook {
     use std::sync::{Mutex, OnceLock};
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
+    };
     use windows::Win32::UI::WindowsAndMessaging::*;
+    use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    const WM_REBIND: u32 = WM_APP + 1;
+
+    fn win_mods(mods: ShortcutMod) -> HOT_KEY_MODIFIERS {
+        let base = match mods {
+            ShortcutMod::CtrlAlt => MOD_CONTROL | MOD_ALT,
+            ShortcutMod::CtrlShift => MOD_CONTROL | MOD_SHIFT,
+            ShortcutMod::AltShift => MOD_ALT | MOD_SHIFT,
+            ShortcutMod::SuperAlt => MOD_WIN | MOD_ALT,
+        };
+        base | MOD_NOREPEAT
+    }
+
+    fn mod_to_u8(m: ShortcutMod) -> u8 {
+        match m {
+            ShortcutMod::CtrlAlt => 0,
+            ShortcutMod::CtrlShift => 1,
+            ShortcutMod::AltShift => 2,
+            ShortcutMod::SuperAlt => 3,
+        }
+    }
+
+    fn u8_to_mod(v: u8) -> ShortcutMod {
+        match v {
+            1 => ShortcutMod::CtrlShift,
+            2 => ShortcutMod::AltShift,
+            3 => ShortcutMod::SuperAlt,
+            _ => ShortcutMod::CtrlAlt,
+        }
+    }
 
     struct State {
         filter: KeyFilter,
@@ -160,27 +212,70 @@ mod hook {
             state.filter.activate(remote.is_some());
             state.remote = remote;
         }
+
+        pub fn set_shortcut_mod(&self, mods: ShortcutMod) {
+            let mut state = STATE.get().unwrap().lock().unwrap();
+            state.filter.set_shortcut_mod(mods);
+        }
     }
 
-    /// Ctrl+Alt+1 到 9 切到悬浮条上的第几台电脑，Ctrl+Alt+0 显示或隐藏悬浮条。
-    pub fn start_shortcuts(notify: Notify) {
-        std::thread::spawn(move || {
-            let mut busy = vec![];
-            for number in 0..10u8 {
-                let keys = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-                if unsafe { RegisterHotKey(None, number as i32 + 1, keys, 0x30 + number as u32) }.is_err() {
-                    busy.push(number);
+    pub struct Shortcuts {
+        tid: Arc<AtomicU32>,
+        want: Arc<AtomicU8>,
+    }
+
+    impl Shortcuts {
+        pub fn set_mod(&self, mods: ShortcutMod) {
+            self.want.store(mod_to_u8(mods), Ordering::SeqCst);
+            let tid = self.tid.load(Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_REBIND, WPARAM(0), LPARAM(0));
                 }
             }
-            if let Some(number) = busy.first() {
-                notify(Event::Say(tf("快捷键 {} 被其他软件占用", &[&label(&number.to_string())])));
+        }
+    }
+
+    fn bind_all(mods: ShortcutMod, notify: &Notify) {
+        for number in 0..10u8 {
+            unsafe {
+                let _ = UnregisterHotKey(None, number as i32 + 1);
             }
+        }
+        let mut busy = vec![];
+        let keys = win_mods(mods);
+        for number in 0..10u8 {
+            if unsafe { RegisterHotKey(None, number as i32 + 1, keys, 0x30 + number as u32) }.is_err() {
+                busy.push(number);
+            }
+        }
+        if let Some(number) = busy.first() {
+            notify(Event::Say(tf("快捷键 {} 被其他软件占用", &[&label(mods, &number.to_string())])));
+        }
+    }
+
+    /// 全局快捷键：修饰键+1 到 9 切电脑，修饰键+0 显示或隐藏悬浮条，支持运行期实时改键。
+    pub fn start_shortcuts(notify: Notify, initial: ShortcutMod) -> Shortcuts {
+        let tid = Arc::new(AtomicU32::new(0));
+        let want = Arc::new(AtomicU8::new(mod_to_u8(initial)));
+        let (t, w) = (tid.clone(), want.clone());
+        std::thread::spawn(move || {
+            let mut msg = MSG::default();
+            unsafe {
+                // 先初始化线程消息队列，避免 PostThreadMessageW 丢消息
+                let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+                t.store(GetCurrentThreadId(), Ordering::SeqCst);
+            }
+            bind_all(u8_to_mod(w.load(Ordering::SeqCst)), &notify);
             pump(|message| {
                 if message.message == WM_HOTKEY {
                     notify(Event::Shortcut(Shortcut::Number(message.wParam.0 as u8 - 1)));
+                } else if message.message == WM_REBIND {
+                    bind_all(u8_to_mod(w.load(Ordering::SeqCst)), &notify);
                 }
             });
         });
+        Shortcuts { tid, want }
     }
 }
 
@@ -228,12 +323,13 @@ pub mod mac {
     }
 
     #[cfg(target_os = "macos")]
-    pub use system::{Hook, start_shortcuts};
+    pub use system::{Hook, Shortcuts, start_shortcuts};
 
     #[cfg(target_os = "macos")]
     mod system {
         use super::super::{KeyFilter, Route, label};
         use super::*;
+        use crate::settings::ShortcutMod;
         use crate::viewer::Remote;
         use crate::{Event, Notify, Shortcut, lang::tf};
         use block2::RcBlock;
@@ -321,6 +417,10 @@ pub mod mac {
                 state.filter.activate(remote.is_some());
                 state.remote = remote;
             }
+
+            pub fn set_shortcut_mod(&self, mods: ShortcutMod) {
+                self.0.lock().unwrap().filter.set_shortcut_mod(mods);
+            }
         }
 
         // ---- 全局快捷键：Carbon 的老接口，不需要权限 ----
@@ -343,11 +443,22 @@ pub mod mac {
             fn GetEventDispatcherTarget() -> *mut c_void;
             fn InstallEventHandler(target: *mut c_void, handler: Handler, count: usize, kinds: *const EventKind, data: *mut c_void, out: *mut *mut c_void) -> i32;
             fn RegisterEventHotKey(code: u32, modifiers: u32, id: HotKeyId, target: *mut c_void, options: u32, out: *mut *mut c_void) -> i32;
+            fn UnregisterEventHotKey(hot_key: *mut c_void) -> i32;
             fn GetEventParameter(event: *mut c_void, name: u32, kind: u32, actual: *mut u32, size: usize, actual_size: *mut usize, data: *mut c_void) -> i32;
         }
 
         const fn four(text: &[u8; 4]) -> u32 {
             u32::from_be_bytes(*text)
+        }
+
+        fn carbon_mods(mods: ShortcutMod) -> u32 {
+            // Carbon: cmdKey=0x0100, shiftKey=0x0200, optionKey=0x0800, controlKey=0x1000
+            match mods {
+                ShortcutMod::CtrlAlt => 0x1800,
+                ShortcutMod::CtrlShift => 0x1200,
+                ShortcutMod::AltShift => 0x0A00,
+                ShortcutMod::SuperAlt => 0x0900,
+            }
         }
 
         extern "C" fn on_hot_key(_: *mut c_void, event: *mut c_void, data: *mut c_void) -> i32 {
@@ -363,27 +474,53 @@ pub mod mac {
             0
         }
 
-        /// Control+Option+数字：1 到 9 切到悬浮条上的第几台电脑，0 显示或隐藏悬浮条。要在主线程调用。
-        pub fn start_shortcuts(notify: Notify) {
+        pub struct Shortcuts {
+            notify: Notify,
+            handles: Mutex<Vec<usize>>,
+        }
+
+        impl Shortcuts {
+            pub fn set_mod(&self, mods: ShortcutMod) {
+                let mut guard = self.handles.lock().unwrap();
+                for ptr in guard.drain(..) {
+                    if ptr != 0 {
+                        unsafe {
+                            UnregisterEventHotKey(ptr as *mut c_void);
+                        }
+                    }
+                }
+                let mut busy = None;
+                let mask = carbon_mods(mods);
+                unsafe {
+                    let target = GetEventDispatcherTarget();
+                    for number in (0..10u8).rev() {
+                        let code = code_of(0x30 + number).unwrap_or_default() as u32;
+                        let id = HotKeyId { signature: four(b"SFlp"), id: number as u32 };
+                        let mut key = null_mut();
+                        if RegisterEventHotKey(code, mask, id, target, 0, &mut key) != 0 {
+                            busy = Some(number);
+                        } else if !key.is_null() {
+                            guard.push(key as usize);
+                        }
+                    }
+                }
+                if let Some(number) = busy {
+                    (self.notify)(Event::Say(tf("快捷键 {} 被其他软件占用", &[&label(mods, &number.to_string())])));
+                }
+            }
+        }
+
+        /// 全局快捷键：1 到 9 切电脑，0 显示或隐藏悬浮条。要在主线程调用。
+        pub fn start_shortcuts(notify: Notify, initial: ShortcutMod) -> Shortcuts {
             let data = Box::into_raw(Box::new(notify.clone())).cast(); // 一直要用，不释放
             let kind = EventKind { class: four(b"keyb"), kind: 5 };
-            let mut busy = None;
             unsafe {
                 let target = GetEventDispatcherTarget();
                 InstallEventHandler(target, on_hot_key, 1, &kind, data, null_mut());
-                for number in (0..10u8).rev() {
-                    let code = code_of(0x30 + number).unwrap_or_default() as u32;
-                    let id = HotKeyId { signature: four(b"SFlp"), id: number as u32 };
-                    let mut key = null_mut();
-                    // 0x1800 是 Control + Option
-                    if RegisterEventHotKey(code, 0x1800, id, target, 0, &mut key) != 0 {
-                        busy = Some(number);
-                    }
-                }
             }
-            if let Some(number) = busy {
-                notify(Event::Say(tf("快捷键 {} 被其他软件占用", &[&label(&number.to_string())])));
-            }
+            let s = Shortcuts { notify, handles: Mutex::new(Vec::new()) };
+            s.set_mod(initial);
+            s
         }
     }
 }
@@ -417,5 +554,10 @@ mod tests {
         assert_eq!(keys.route(0x34, true), Route::Shortcut(Shortcut::Number(4))); // 一直按着 Ctrl+Alt
         assert_eq!(keys.route(0x0D, true), Route::Shortcut(Shortcut::Full));
         assert_eq!((keys.route(65, true), keys.route(65, true), keys.route(65, false)), (Route::Remote, Route::Remote, Route::Remote));
+        // 自定义快捷键组合（Ctrl+Shift）
+        keys.set_shortcut_mod(ShortcutMod::CtrlShift);
+        assert_eq!(keys.route(0xA4, false), Route::Local); // Alt 是在上次激活前按下的，松开归本机
+        assert_eq!(keys.route(0xA0, true), Route::Remote);
+        assert_eq!(keys.route(0x35, true), Route::Shortcut(Shortcut::Number(5)));
     }
 }

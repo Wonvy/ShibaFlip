@@ -1,10 +1,14 @@
 //! Windows：快速截屏（DXGI），不行时用普通截屏（GDI）；SendInput 模拟键鼠。
-use super::{Desktop, Grabber, Injector};
+use super::{
+    CURSOR_ALL, CURSOR_DEFAULT, CURSOR_EW, CURSOR_HAND, CURSOR_NESW, CURSOR_NO, CURSOR_NS, CURSOR_NWSE,
+    CURSOR_TEXT, CURSOR_WAIT, Desktop, Grabber, Injector,
+};
 use crate::geometry::Area;
 use crate::log;
 use crate::picture::Image;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HMODULE, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -60,6 +64,39 @@ impl Desktop for WindowsDesktop {
     fn injector(&self) -> Box<dyn Injector> {
         Box::new(WindowsInjector::default())
     }
+    fn cursor_shape(&self) -> u8 {
+        current_cursor_shape()
+    }
+}
+
+fn current_cursor_shape() -> u8 {
+    static KNOWN: OnceLock<Vec<(usize, u8)>> = OnceLock::new();
+    let table = KNOWN.get_or_init(|| unsafe {
+        let pairs = [
+            (IDC_IBEAM, CURSOR_TEXT),
+            (IDC_HAND, CURSOR_HAND),
+            (IDC_SIZEWE, CURSOR_EW),
+            (IDC_SIZENS, CURSOR_NS),
+            (IDC_SIZENWSE, CURSOR_NWSE),
+            (IDC_SIZENESW, CURSOR_NESW),
+            (IDC_SIZEALL, CURSOR_ALL),
+            (IDC_WAIT, CURSOR_WAIT),
+            (IDC_APPSTARTING, CURSOR_WAIT),
+            (IDC_NO, CURSOR_NO),
+        ];
+        pairs
+            .into_iter()
+            .filter_map(|(id, code)| LoadCursorW(None, id).ok().map(|h| (h.0 as usize, code)))
+            .collect()
+    });
+    let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+    if unsafe { GetCursorInfo(&mut info) }.is_ok() {
+        let handle = info.hCursor.0 as usize;
+        if let Some((_, code)) = table.iter().find(|(h, _)| *h == handle) {
+            return *code;
+        }
+    }
+    CURSOR_DEFAULT
 }
 
 struct WindowsGrabber {

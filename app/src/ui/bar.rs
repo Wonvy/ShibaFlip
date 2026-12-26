@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 const BAR: &str = "ShibaFlip-bar";
 const PER_ROW: usize = 12;
 const CELL: egui::Vec2 = vec2(30.0, 26.0);
+/// 开启“自动隐藏”后收起时的极细边条高度。
+const PEEK_HEIGHT: f32 = 6.0;
 const PREVIEW: egui::Vec2 = vec2(320.0, 180.0);
-const MENU: egui::Vec2 = vec2(210.0, 248.0);
+const MENU: egui::Vec2 = vec2(210.0, 274.0);
 const GAP: f32 = 4.0;
 /// 弹出时从下面这么远滑上来。
 const SLIDE: f32 = 8.0;
@@ -49,6 +51,10 @@ pub struct Bar {
     /// 滚轮切换累计量（适配触控板平滑滚动）与防连跳冷却。
     wheel_acc: f32,
     wheel_at: Option<Instant>,
+    /// 自动贴边隐藏：离开计时、当前是否收起、展开时刻（用于柔和淡入）。
+    idle_since: Option<Instant>,
+    collapsed: bool,
+    expanded_at: Option<Instant>,
     preview_protected: Option<bool>,
     menu_protected: Option<bool>,
 }
@@ -85,7 +91,41 @@ impl Bar {
 impl App {
     fn bar_size(&self) -> egui::Vec2 {
         let count = self.settings.ordered().len().max(1);
-        vec2(count.min(PER_ROW) as f32 * CELL.x, count.div_ceil(PER_ROW) as f32 * CELL.y)
+        let h = if self.bar.collapsed { PEEK_HEIGHT } else { count.div_ceil(PER_ROW) as f32 * CELL.y };
+        vec2(count.min(PER_ROW) as f32 * CELL.x, h)
+    }
+
+    fn update_autohide(&mut self, ctx: &Context) {
+        if !self.settings.bar_autohide {
+            self.bar.collapsed = false;
+            self.bar.idle_since = None;
+            return;
+        }
+        let has_files = ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
+        let engaged = mouse(ctx).is_some()
+            || has_files
+            || self.bar.held.is_some()
+            || self.bar.menu.is_some()
+            || self.bar.preview.is_some()
+            || self.bar.hint.is_some()
+            || self.bar.pointed.is_some();
+        if engaged {
+            self.bar.idle_since = None;
+            if self.bar.collapsed {
+                self.bar.collapsed = false;
+                self.bar.expanded_at = Some(Instant::now());
+                ctx.request_repaint();
+            }
+        } else if !self.bar.collapsed {
+            let since = *self.bar.idle_since.get_or_insert_with(Instant::now);
+            let delay = Duration::from_millis(750);
+            if since.elapsed() >= delay {
+                self.bar.collapsed = true;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(delay - since.elapsed());
+            }
+        }
     }
 
     pub fn bar_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
@@ -121,13 +161,16 @@ impl App {
             let (corner, size) = (area.min.round(), area.size().round());
             desktop::mac::watch_area(Area::new(corner.x as i32, corner.y as i32, size.x as i32, size.y as i32));
         }
+        self.update_autohide(&ctx);
         let size = self.bar_size();
         if ctx.input(|i| (i.viewport_rect().size() - size).abs().max_elem() > 0.6) {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
         self.place_bar(&ctx);
         self.draw_bar(ui);
-        self.bar_mouse(ui);
+        if !self.bar.collapsed {
+            self.bar_mouse(ui);
+        }
         self.bar_timer(&ctx);
         if self.bar.hint.as_ref().is_some_and(|(_, end)| Instant::now() >= *end) {
             self.bar.hint = None;
@@ -156,8 +199,24 @@ impl App {
         self.settings.ordered().into_iter().enumerate().map(cell).collect()
     }
 
-    fn draw_bar(&mut self, ui: &Ui) {
-        let (painter, whole) = (ui.painter(), ui.max_rect());
+    fn draw_bar(&mut self, ui: &mut Ui) {
+        let whole = ui.max_rect();
+        if self.bar.collapsed {
+            let painter = ui.painter();
+            painter.rect_filled(whole, 0.0, paper());
+            // 收起态：极简微光把手，鼠标划过立即展开
+            let grip = Rect::from_center_size(whole.center(), vec2((whole.width() * 0.36).clamp(18.0, 44.0), 2.0));
+            painter.rect_filled(grip, 1.0, muted().gamma_multiply(0.75));
+            return;
+        }
+        if let Some(since) = self.bar.expanded_at {
+            let alpha = appear(ui.ctx(), since);
+            ui.set_opacity(alpha);
+            if alpha >= 1.0 {
+                self.bar.expanded_at = None;
+            }
+        }
+        let painter = ui.painter();
         painter.rect_filled(whole, 0.0, paper());
         let cells = self.cells();
         let hovered = if self.bar.held.is_some() || self.bar.menu.is_some() {
@@ -553,7 +612,7 @@ impl App {
                     screen.update(stream, &ctx);
                     match stream.state() {
                         State::Live => drop(screen.draw(ui, area)),
-                        State::Connecting => text("…"),
+                        State::Connecting | State::Reconnecting => text("…"),
                         State::Blocked => text(t(remote::NO_PICTURE)),
                         State::Closed => text(t("连接不上")),
                     }
@@ -690,6 +749,11 @@ impl App {
         }
         if row(ui, t("设置")) {
             self.open_setup(&ctx);
+            return true;
+        }
+        if row(ui, if self.settings.bar_autohide { t("✔ 自动隐藏") } else { t("自动隐藏") }) {
+            self.settings.bar_autohide = !self.settings.bar_autohide;
+            self.save();
             return true;
         }
         if row(ui, t("隐藏")) {

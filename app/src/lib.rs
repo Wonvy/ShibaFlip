@@ -1,5 +1,6 @@
 //! ShibaFlip：在局域网里快速切换和操作多台电脑。
 pub mod audio;
+pub mod autostart;
 pub mod clipboard;
 pub mod code;
 pub mod control;
@@ -19,6 +20,7 @@ pub mod rdp;
 pub mod relay;
 pub mod settings;
 pub mod switcher;
+pub mod tray;
 pub mod tunnel;
 pub mod update;
 pub mod viewer;
@@ -71,6 +73,12 @@ pub enum Event {
     Redraw,
     /// 远程窗口或悬浮条上的短暂提示（如文件同步进度）。
     Toast(String),
+    /// 系统托盘菜单点击或左键唤起动作。
+    Tray(tray::TrayAction),
+    /// RDP 节点后台 TCP 在线探测结果（代号 -> 是否可达）。
+    RdpStatus(std::collections::BTreeMap<String, bool>),
+    /// 文件拖拽/剪贴板传输实时进度。
+    Transfer(clipboard::TransferProgress),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

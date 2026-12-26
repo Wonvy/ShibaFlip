@@ -2,7 +2,7 @@
 use super::*;
 use eframe::egui::{Rect, RichText, Sense, ViewportCommand};
 use shibaflip::monitors::{COMMON, input_name};
-use shibaflip::settings::arrange;
+use shibaflip::settings::{ShortcutMod, arrange};
 use shibaflip::update::VERSION;
 use std::collections::BTreeSet;
 
@@ -113,7 +113,7 @@ impl App {
         let rows = draft.values.sides().len().clamp(1, 6);
         let table = rows as f32 * ROW + HEAD;
         let width = (FIXED + usable.len() as f32 * COLUMN + 68.0).clamp(540.0, 980.0);
-        let height = (206.0 + table).clamp(380.0, 500.0);
+        let height = (214.0 + table).clamp(436.0, 540.0);
         let builder = egui::ViewportBuilder::default()
             .with_icon(ICON.clone())
             .with_title(t("设置"))
@@ -439,6 +439,41 @@ impl App {
                     });
                     if choice != self.settings.language {
                         self.set_language(choice);
+                    }
+                });
+            });
+            hairline(ui);
+            // 快捷键前缀修饰键
+            ui.horizontal(|ui| {
+                ui.label(t("快捷键"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut chosen = self.settings.shortcut_mod;
+                    egui::ComboBox::from_id_salt("shortcut_mod")
+                        .selected_text(chosen.display_name())
+                        .width(126.0)
+                        .show_ui(ui, |ui| {
+                            for m in ShortcutMod::ALL {
+                                ui.selectable_value(&mut chosen, m, m.display_name());
+                            }
+                        });
+                    if chosen != self.settings.shortcut_mod {
+                        self.set_shortcut_mod(chosen);
+                    }
+                });
+            });
+            hairline(ui);
+            // 悬浮条自动隐藏与开机自启
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut self.settings.bar_autohide, t("悬浮条自动隐藏")).changed() {
+                    self.save();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut auto_start = self.autostart;
+                    if ui.checkbox(&mut auto_start, t("开机自启动")).changed() {
+                        match shibaflip::autostart::set_enabled(auto_start) {
+                            Ok(()) => self.autostart = auto_start,
+                            Err(err) => self.say(tf("设置保存失败：{}", &[&err])),
+                        }
                     }
                 });
             });

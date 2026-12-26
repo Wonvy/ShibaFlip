@@ -230,6 +230,7 @@ impl App {
             let preview_rect = Rect::from_min_max(place.min + vec2(6.0, 6.0), pos2(place.max.x - 6.0, place.max.y - FOOTER));
             ui.painter().rect_filled(preview_rect, 9.0, Color32::from_gray(0x11));
             let lan_online = active || self.places.contains_key(&side);
+            let side_online = self.is_side_online(&side);
             let rdp_target = (!lan_online).then(|| self.rdp_target(&side)).flatten();
             let remote_kind = if rdp_target.is_some() { None } else { self.remote_only_kind(&side) };
             let rdp_open = rdp_target.is_some() && self.rdp.is_open(&side);
@@ -255,7 +256,7 @@ impl App {
                         ui.painter().rect_filled(pill, 5.0, Color32::from_black_alpha(150));
                         ui.painter().galley(pill.min + vec2(5.0, 2.0), tag, Color32::WHITE);
                     }
-                    State::Connecting => {
+                    State::Connecting | State::Reconnecting => {
                         ui.painter().text(preview_rect.center(), Align2::CENTER_CENTER, t("正在连接…"), FontId::proportional(12.0), Color32::from_gray(0x90));
                     }
                     State::Blocked => {
@@ -268,14 +269,20 @@ impl App {
             } else if let Some(rdp) = &rdp_target {
                 let tag = ui.painter().layout_no_wrap("RDP".into(), FontId::proportional(10.0), Color32::WHITE);
                 let pill = Rect::from_min_size(preview_rect.min + vec2(6.0, 6.0), tag.size() + vec2(10.0, 4.0));
-                ui.painter().rect_filled(pill, 5.0, RDP_PILL.gamma_multiply(0.92));
+                let badge_col = if side_online { RDP_PILL.gamma_multiply(0.92) } else { OFFLINE.gamma_multiply(0.88) };
+                ui.painter().rect_filled(pill, 5.0, badge_col);
                 ui.painter().galley(pill.min + vec2(5.0, 2.0), tag, Color32::WHITE);
+                let (title_text, title_col) = if side_online {
+                    (t("RDP 远程 · 点击连接"), Color32::from_rgb(0xDD, 0xD6, 0xFE))
+                } else {
+                    (t("离线"), Color32::from_rgb(0xFC, 0xA5, 0xA5))
+                };
                 ui.painter().text(
                     preview_rect.center() - vec2(0.0, 5.0),
                     Align2::CENTER_CENTER,
-                    t("RDP 远程 · 点击连接"),
+                    title_text,
                     FontId::proportional(12.0),
-                    Color32::from_rgb(0xDD, 0xD6, 0xFE),
+                    title_col,
                 );
                 ui.painter().text(
                     preview_rect.center() + vec2(0.0, 14.0),

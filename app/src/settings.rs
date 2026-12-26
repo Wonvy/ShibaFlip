@@ -45,6 +45,8 @@ pub struct Settings {
     /// 显示器 -> (电脑代号 -> 接口编号)
     pub inputs: BTreeMap<String, BTreeMap<String, u8>>,
     pub bar_shown: bool,
+    /// 悬浮条未悬停时自动贴边收起成极细边条。
+    pub bar_autohide: bool,
     /// 悬浮条上次在本机桌面的位置，只用来判断在哪台显示器上。
     pub bar_at: Option<(i32, i32)>,
     pub place: Option<[f64; 3]>,
@@ -61,6 +63,8 @@ pub struct Settings {
     pub order: Vec<String>,
     pub monitor_order: Vec<String>,
     pub theme: Theme,
+    /// 全局切换快捷键的前缀修饰键组合。
+    pub shortcut_mod: ShortcutMod,
     /// 空的跟随系统，zh、en，或导入的语言的名字。
     pub language: String,
     pub auto_update: bool,
@@ -88,6 +92,64 @@ pub enum Theme {
     Dark,
 }
 
+/// 全局切换快捷键的修饰键组合（避免与 IDE 或系统快捷键冲突）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShortcutMod {
+    #[default]
+    CtrlAlt,
+    CtrlShift,
+    AltShift,
+    SuperAlt,
+}
+
+impl ShortcutMod {
+    pub const ALL: [Self; 4] = [Self::CtrlAlt, Self::CtrlShift, Self::AltShift, Self::SuperAlt];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CtrlAlt => "ctrl_alt",
+            Self::CtrlShift => "ctrl_shift",
+            Self::AltShift => "alt_shift",
+            Self::SuperAlt => "super_alt",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "ctrl_shift" => Self::CtrlShift,
+            "alt_shift" => Self::AltShift,
+            "super_alt" => Self::SuperAlt,
+            _ => Self::CtrlAlt,
+        }
+    }
+
+    pub fn prefix(self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            match self {
+                Self::CtrlAlt => "⌃⌥",
+                Self::CtrlShift => "⌃⇧",
+                Self::AltShift => "⌥⇧",
+                Self::SuperAlt => "⌘⌥",
+            }
+        } else {
+            match self {
+                Self::CtrlAlt => "Ctrl+Alt+",
+                Self::CtrlShift => "Ctrl+Shift+",
+                Self::AltShift => "Alt+Shift+",
+                Self::SuperAlt => "Win+Alt+",
+            }
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            self.prefix()
+        } else {
+            self.prefix().trim_end_matches('+')
+        }
+    }
+}
+
 /// 按 order 排好；没有列出的保持原来的先后，接在后面。
 pub fn arrange<T>(mut items: Vec<T>, order: &[String], key: impl Fn(&T) -> &str) -> Vec<T> {
     items.sort_by_key(|item| order.iter().position(|o| o == key(item)).unwrap_or(usize::MAX));
@@ -103,6 +165,7 @@ impl Default for Settings {
             lan_code: String::new(),
             inputs: BTreeMap::new(),
             bar_shown: true,
+            bar_autohide: false,
             bar_at: None,
             place: None,
             remote: false,
@@ -114,6 +177,7 @@ impl Default for Settings {
             order: vec![],
             monitor_order: vec![],
             theme: Theme::Auto,
+            shortcut_mod: ShortcutMod::CtrlAlt,
             language: String::new(),
             auto_update: true,
             skip: String::new(),
@@ -161,6 +225,7 @@ impl Settings {
         }
         let bar = &value["toolbar"];
         found.bar_shown = bar["show"].as_bool().unwrap_or(true);
+        found.bar_autohide = bar["autohide"].as_bool() == Some(true);
         found.bar_at = bar["x"].as_i64().zip(bar["y"].as_i64()).map(|(x, y)| (x as i32, y as i32));
         found.place = clean_place(&value["place"]);
         found.remote = value["remote"].as_bool() == Some(true);
@@ -185,6 +250,7 @@ impl Settings {
             Some("dark") => Theme::Dark,
             _ => Theme::Auto,
         };
+        found.shortcut_mod = value["shortcut"].as_str().map(ShortcutMod::parse).unwrap_or_default();
         found.language = value["language"].as_str().unwrap_or_default().to_string();
         found.auto_update = value["update"]["auto"].as_bool() != Some(false);
         found.skip = value["update"]["skip"].as_str().unwrap_or_default().to_string();
@@ -219,10 +285,11 @@ impl Settings {
         let value = json!({
             "this_pc": self.this_pc, "count": self.count, "names": self.names, "lan_code": self.lan_code,
             "inputs": self.inputs, "place": self.place, "remote": self.remote,
-            "toolbar": {"show": self.bar_shown, "x": self.bar_at.map(|p| p.0), "y": self.bar_at.map(|p| p.1)},
+            "toolbar": {"show": self.bar_shown, "autohide": self.bar_autohide, "x": self.bar_at.map(|p| p.0), "y": self.bar_at.map(|p| p.1)},
             "view": {"height": self.height, "full": self.full, "audio": self.audio, "windowed": self.windowed, "full_sides": self.full_sides},
             "known": self.known, "guided": self.guided, "order": self.order, "monitor_order": self.monitor_order, "language": self.language,
             "theme": match self.theme { Theme::Auto => "auto", Theme::Light => "light", Theme::Dark => "dark" },
+            "shortcut": self.shortcut_mod.as_str(),
             "update": {"auto": self.auto_update, "skip": self.skip},
             "hidden": self.hidden,
             "wan": {"relay": self.relay, "endpoints": self.endpoints, "tunnel": self.tunnel},

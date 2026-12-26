@@ -301,7 +301,7 @@ impl App {
             let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
             demo(ui, area, self.settings.ordered(), &self.settings.this_pc, guide.since);
             let number = |side: &str| self.settings.ordered().iter().position(|s| s == side).map_or(1, |n| n + 1);
-            let keys = keyboard::label(&number(&guide.other).to_string());
+            let keys = keyboard::label(self.settings.shortcut_mod, &number(&guide.other).to_string());
             for (what, how) in [
                 (tf("点 {}", &[&guide.other]), tf("切到 {}", &[&name])),
                 (tf("点 {}", &[&self.settings.this_pc]), t("回到本机").to_string()),

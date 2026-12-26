@@ -17,7 +17,7 @@ Free, open-source, end-to-end encrypted — **works with or without hardware.**
 </div>
 
 > [!NOTE]
-> **Active Development (v0.7.0):** Install the **same version** on all paired computers. Supports **Windows**, **macOS**, and **Linux (x86_64 X11/Xorg + headless `--host` mode)** with LAN-first fast switching, per-computer windowed mode, Cloudflare Workers relay ([`relay/`](relay/)), and built-in `cloudflared` tunnel support.
+> **Active Development (v0.8.0):** Install the **same version** on all paired computers. Supports **Windows**, **macOS**, and **Linux (x86_64 X11/Xorg + headless `--host` mode)** with LAN-first switching, one-click `rdp://` cards with live TCP health checks, hover scroll-wheel bar switching, edge auto-hide, system tray & autostart, IMA-ADPCM audio sync (Windows + macOS), auto-reconnect, cursor shape sync, and customizable global shortcuts.
 
 ---
 
@@ -32,10 +32,10 @@ Free, open-source, end-to-end encrypted — **works with or without hardware.**
 
 <br>
 
-| Settings, DDC/CI & Preferences | Floating Bar, Live Preview & Quick Menu |
+| Minimalist 3-Tab Settings | Floating Bar, Live Preview & Quick Menu |
 | :---: | :---: |
 | <img src="docs/images/settings-window.png" alt="ShibaFlip Settings Window" width="100%"> | <img src="docs/images/floating-bar.png" alt="ShibaFlip Floating Bar, Hover Preview, and Context Menu" width="100%"> |
-| *Organized 3-card Settings for DDC/CI monitor inputs, LAN pairing, Relay server, `cloudflared` tunnel, themes, logs, and updates.* | *Center-zoom hover badges with 8 FPS preview and drag-to-switch file drop (left), plus right-click controls for fullscreen, audio, resolution, and displays (right).* |
+| *Clean segmented Settings (**Computers** · **Connection** · **General**) for DDC/CI inputs, `rdp://` hosts, Relay/tunnel, shortcuts, auto-hide, and launch-at-startup.* | *Center-zoom hover badges, scroll-wheel switching, 8 FPS preview, optional edge auto-hide, and drag-to-switch file drop (left), plus right-click quick controls (right).* |
 
 </div>
 
@@ -54,17 +54,18 @@ Free, open-source, end-to-end encrypted — **works with or without hardware.**
     - **Built-In `cloudflared` Quick Tunnel & Direct Endpoints**: Start a `cloudflared` quick tunnel (`https://xxx.trycloudflare.com`) directly in Settings, or paste a Cloudflare Named Tunnel / Tailscale / DDNS address (`https://...`, `wss://...`, or `host:port`)—**no `cloudflared` needed on the viewing PC**.
   - Secured everywhere with the **Noise Protocol** (`Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s`) with ephemeral Curve25519 keys for forward secrecy—neither relays nor tunnels ever see plaintext screen, audio, clipboard, or input data.
   - High-speed native capture (**DXGI Desktop Duplication** with GDI fallback on Windows; **ScreenCaptureKit** on macOS 13+), 64 px horizontal delta band diffing, multi-core SIMD JPEG compression, progressive clarity refinement, up to **60 FPS**, and selectable resolution caps (`Auto`, `2160p`, `1440p`, `1080p`, `720p`).
-  - Full keyboard capture when focused (including `Alt+Tab` and `Win`/`Command` keys), **anti-nesting protection** (`WDA_EXCLUDEFROMCAPTURE` + mutual-loop auto-close), and instant multi-monitor switching (`Ctrl+Alt+←/→`).
-- **Low-Latency Audio Sync, Clipboard & Cross-Screen File Drag-and-Drop (Windows)**
-  - Real-time system audio forwarding via **Windows WASAPI loopback** (48 kHz stereo PCM with silence suppression and one-click mute toggle in the bar menu).
-  - Seamless bidirectional clipboard sharing for **text, images/screenshots, and files or folders** (up to 256 MB, streamed over a low-priority encrypted queue so video & input never stutter—just `Ctrl+C` on one PC and `Ctrl+V` on the other).
+  - Full keyboard capture when focused (including `Alt+Tab` and `Win`/`Command` keys), **remote cursor shape sync**, **silent auto-reconnect** on transient network drops, a **top-hover floating control pill** (FPS, fullscreen/windowed, audio, display switch, disconnect), **anti-nesting protection** (`WDA_EXCLUDEFROMCAPTURE` + mutual-loop auto-close), and instant multi-monitor switching (`Ctrl+Alt+←/→`).
+  - **One-Click `rdp://` Remote Desktop Cards**: Paste `rdp://[user@]host[:port]` into any PC's remote address to launch native RDP (reusing Windows Credential Manager credentials without popups), with automatic live TCP online/offline probing and click-to-minimize hiding.
+- **Compressed Audio Sync (Windows + macOS), Clipboard & Cross-Screen Drag-and-Drop**
+  - Real-time system audio forwarding on **Windows (WASAPI)** and **macOS (ScreenCaptureKit + CoreAudio)** with **4:1 IMA-ADPCM compression** (~48 KB/s instead of 192 KB/s, silence suppression, and one-click mute toggle).
+  - Seamless bidirectional clipboard sharing for **text, images/screenshots, and files or folders** (up to 256 MB, streamed over a low-priority encrypted queue with a live **progress bar & Cancel button**).
   - **Cross-screen drag-and-drop via the floating bar**: drag files over any PC badge on the floating bar to automatically switch to its screen, aim at a destination folder, desktop, or chat window while the remote cursor tracks live underneath, and release to copy and paste right where you drop.
 - **Lossless DDC/CI Monitor Input Switching**
   - Commands monitors directly over DDC/CI to switch DisplayPort, HDMI, and USB-C inputs—no video passthrough box required, so **4K, high refresh rates, HDR, and VRR are completely untouched**.
   - Drag monitor columns and computer cards to match your physical desk layout.
-- **Ultra-Compact Synchronized Floating Bar**
-  - Always-on-top, non-activating bar (`A | B | C ...`) that automatically stays out of remote captures (`ContentProtected`).
-  - Drag anywhere on screen—its relative position syncs over the LAN across all paired machines, even across mixed resolutions and DPI scales.
+- **Ultra-Compact Synchronized Floating Bar & System Tray**
+  - Always-on-top, non-activating pill (`A | B | C ...`) with **center-zoom hover**, **hover scroll-wheel switching** (auto-skipping offline red nodes), optional **edge auto-hide**, and automatic `ContentProtected` hiding from remote captures.
+  - Native **Windows system tray icon & menu** plus one-click **Launch at startup** (Windows Registry, macOS LaunchAgent, Linux XDG autostart) and **customizable global shortcut chords** (`Ctrl+Alt`, `Ctrl+Shift`, `Alt+Shift`, `Win+Alt` / `⌘⌥`).
 - **Polished Cross-Platform Experience**
   - Native **Windows** and **macOS Universal** (Apple Silicon + Intel, macOS 13+) Rust binaries.
   - Built-in **English & Chinese** UI with JSON export/import for community translations, **Light / Dark / System** themes, smooth animations, and **in-app online updates** with release notes.
@@ -133,7 +134,7 @@ Download from [**GitHub Releases**](https://github.com/Wonvy/ShibaFlip/releases/
 - **Forward-Secret Streaming**: All video frames and input events are encrypted with **Noise `NNpsk0` (X25519 + ChaCha20-Poly1305 + BLAKE2s)**.
 - **Transparent Activity Indicator**: A red line appears along the bottom of the floating bar whenever another paired computer is actively controlling your machine.
 
-> **Current Limitations:** Viewing lock screens or administrator/UAC prompts is not yet supported; audio sync and file clipboard sharing are currently implemented on Windows.
+> **Current Limitations:** Viewing lock screens or administrator/UAC prompts is not yet supported; file clipboard sharing is currently implemented on Windows (audio sync works on both Windows and macOS).
 
 ---
 

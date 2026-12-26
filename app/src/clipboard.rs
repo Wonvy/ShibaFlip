@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
@@ -27,6 +27,22 @@ const SUB_TEXT: u8 = b'T';
 const SUB_DIB: u8 = b'I';
 const SUB_FILES_BEGIN: u8 = b'B';
 const SUB_FILES_END: u8 = b'E';
+const SUB_FILES_CANCEL: u8 = b'X';
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDir {
+    Sending,
+    Receiving,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub dir: TransferDir,
+    pub files: usize,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub active: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum ClipItem {
@@ -175,7 +191,9 @@ struct IncomingTransfer {
     roots: Vec<PathBuf>,
     files: Vec<Option<IncomingFile>>,
     file_count: usize,
+    done_bytes: u64,
     total_bytes: u64,
+    last_report: Instant,
     /// 若来自跨屏拖拽落点，传输完成后在对应画面位置点击并 Ctrl+V 自动粘贴。
     drop_at: Option<[f64; 2]>,
 }
@@ -187,6 +205,7 @@ struct State {
 }
 
 type Notice = Arc<dyn Fn(String) + Send + std::marker::Sync>;
+type ProgressCb = Arc<dyn Fn(TransferProgress) + Send + std::marker::Sync>;
 type DropAction = Arc<dyn Fn([f64; 2]) + Send + std::marker::Sync>;
 
 /// 挂在一条远程加密连接上的双向剪贴板同步器（Host 和 Viewer 共用同一套逻辑）。
@@ -196,19 +215,26 @@ pub struct Sync {
     upload_gen: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
     notice: Notice,
+    progress: ProgressCb,
     on_drop: Option<DropAction>,
     watcher: Option<JoinHandle<()>>,
 }
 
 impl Sync {
-    pub fn start(outlet: Outlet, push_initial: bool, notice: Notice, on_drop: Option<DropAction>) -> Self {
+    pub fn start(
+        outlet: Outlet,
+        push_initial: bool,
+        notice: Notice,
+        progress: ProgressCb,
+        on_drop: Option<DropAction>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(State { last_remote_hash: None, last_written_seq: None, incoming: None }));
         let upload_gen = Arc::new(AtomicU64::new(1));
         let stopping = Arc::new(AtomicBool::new(false));
-        let (w_out, w_state, w_gen, w_stop, w_notice) =
-            (outlet.clone(), state.clone(), upload_gen.clone(), stopping.clone(), notice.clone());
-        let watcher = thread::spawn(move || watch_loop(w_out, w_state, w_gen, w_stop, push_initial, w_notice));
-        Self { outlet, state, upload_gen, stopping, notice, on_drop, watcher: Some(watcher) }
+        let (w_out, w_state, w_gen, w_stop, w_notice, w_prog) =
+            (outlet.clone(), state.clone(), upload_gen.clone(), stopping.clone(), notice.clone(), progress.clone());
+        let watcher = thread::spawn(move || watch_loop(w_out, w_state, w_gen, w_stop, push_initial, w_notice, w_prog));
+        Self { outlet, state, upload_gen, stopping, notice, progress, on_drop, watcher: Some(watcher) }
     }
 
     /// 主动发送拖拽过来的文件列表；若带 drop_at，对方收完后会在目标位置自动执行粘贴。
@@ -216,7 +242,27 @@ impl Sync {
         if paths.is_empty() {
             return;
         }
-        send_files_async(&self.outlet, paths, drop_at, &self.upload_gen, &self.stopping, &self.notice);
+        send_files_async(&self.outlet, paths, drop_at, &self.upload_gen, &self.stopping, &self.notice, &self.progress);
+    }
+
+    /// 取消当前正在进行的文件上传或接收，并通知对端清理临时目录。
+    pub fn cancel_transfer(&self) {
+        let cancelled_id = self.upload_gen.fetch_add(1, Ordering::SeqCst);
+        let mut cancel_pkt = Vec::with_capacity(9);
+        cancel_pkt.push(SUB_FILES_CANCEL);
+        cancel_pkt.extend_from_slice(&cancelled_id.to_be_bytes());
+        self.outlet.send(b'C', &cancel_pkt);
+        if let Some(inc) = self.state.lock().unwrap().incoming.take() {
+            let _ = fs::remove_dir_all(&inc.dir);
+        }
+        (self.progress)(TransferProgress {
+            dir: TransferDir::Sending,
+            files: 0,
+            done_bytes: 0,
+            total_bytes: 0,
+            active: false,
+        });
+        log::info("clip", "file transfer cancelled by user");
     }
 
     /// 处理收到的 b'C'（剪贴板控制/文本/图片）和 b'D'（文件数据分片）消息。
@@ -255,6 +301,23 @@ impl Sync {
             SUB_FILES_END if body.len() == 8 => {
                 let id = u64::from_be_bytes(body.try_into().unwrap());
                 self.finish_files(id);
+            }
+            SUB_FILES_CANCEL if body.len() == 8 => {
+                let id = u64::from_be_bytes(body.try_into().unwrap());
+                let mut st = self.state.lock().unwrap();
+                if st.incoming.as_ref().is_some_and(|t| t.id == id)
+                    && let Some(inc) = st.incoming.take()
+                {
+                    let _ = fs::remove_dir_all(&inc.dir);
+                    drop(st);
+                    (self.progress)(TransferProgress {
+                        dir: TransferDir::Receiving,
+                        files: 0,
+                        done_bytes: 0,
+                        total_bytes: 0,
+                        active: false,
+                    });
+                }
             }
             _ => {}
         }
@@ -311,7 +374,24 @@ impl Sync {
         });
         log::info("clip", format!("receiving {file_count} file(s) ({total} bytes, drop={drop_at:?}) into {}", dir.display()));
         (self.notice)(tf("正在接收 {} 个文件…", &[&file_count]));
-        self.state.lock().unwrap().incoming = Some(IncomingTransfer { id, dir, roots, files, file_count, total_bytes: total, drop_at });
+        (self.progress)(TransferProgress {
+            dir: TransferDir::Receiving,
+            files: file_count,
+            done_bytes: 0,
+            total_bytes: total,
+            active: true,
+        });
+        self.state.lock().unwrap().incoming = Some(IncomingTransfer {
+            id,
+            dir,
+            roots,
+            files,
+            file_count,
+            done_bytes: 0,
+            total_bytes: total,
+            last_report: Instant::now(),
+            drop_at,
+        });
     }
 
     fn handle_chunk(&self, payload: &[u8]) {
@@ -327,10 +407,26 @@ impl Sync {
         if slot.written.saturating_add(data.len() as u64) > slot.expected + 1024 {
             return;
         }
+        let mut report = None;
         if let Some(file) = slot.file.as_mut()
             && file.write_all(data).is_ok()
         {
             slot.written += data.len() as u64;
+            inc.done_bytes = inc.done_bytes.saturating_add(data.len() as u64).min(inc.total_bytes);
+            if inc.last_report.elapsed() >= Duration::from_millis(120) {
+                inc.last_report = Instant::now();
+                report = Some(TransferProgress {
+                    dir: TransferDir::Receiving,
+                    files: inc.file_count,
+                    done_bytes: inc.done_bytes,
+                    total_bytes: inc.total_bytes,
+                    active: true,
+                });
+            }
+        }
+        drop(st);
+        if let Some(p) = report {
+            (self.progress)(p);
         }
     }
 
@@ -348,6 +444,8 @@ impl Sync {
         let roots: Vec<PathBuf> = inc.roots.into_iter().filter(|p| p.exists()).collect();
         if roots.is_empty() {
             let _ = fs::remove_dir_all(&inc.dir);
+            drop(st);
+            (self.progress)(TransferProgress { dir: TransferDir::Receiving, files: 0, done_bytes: 0, total_bytes: 0, active: false });
             return;
         }
         let drop_at = inc.drop_at;
@@ -357,12 +455,22 @@ impl Sync {
             st.last_written_seq = Some(seq);
             log::info("clip", format!("staged {} file(s) ({} bytes) to clipboard", inc.file_count, inc.total_bytes));
             drop(st);
+            (self.progress)(TransferProgress {
+                dir: TransferDir::Receiving,
+                files: inc.file_count,
+                done_bytes: inc.total_bytes,
+                total_bytes: inc.total_bytes,
+                active: false,
+            });
             if let (Some(at), Some(action)) = (drop_at, &self.on_drop) {
                 action(at);
                 (self.notice)(tf("已拖入 {} 个文件", &[&inc.file_count]));
             } else {
                 (self.notice)(tf("已同步 {} 个文件，可直接粘贴", &[&inc.file_count]));
             }
+        } else {
+            drop(st);
+            (self.progress)(TransferProgress { dir: TransferDir::Receiving, files: 0, done_bytes: 0, total_bytes: 0, active: false });
         }
     }
 }
@@ -385,6 +493,7 @@ fn watch_loop(
     stopping: Arc<AtomicBool>,
     push_initial: bool,
     notice: Notice,
+    progress: ProgressCb,
 ) {
     let mut last_seq = platform::sequence();
     let mut last_sent_hash: Option<[u8; 32]> = None;
@@ -396,7 +505,7 @@ fn watch_loop(
     {
         let h = item_hash(&item);
         last_sent_hash = Some(h);
-        send_item(&outlet, item, &upload_gen, &stopping, &notice);
+        send_item(&outlet, item, &upload_gen, &stopping, &notice, &progress);
     }
 
     while !stopping.load(Ordering::SeqCst) && !outlet.is_closed() {
@@ -424,7 +533,7 @@ fn watch_loop(
             }
         }
         last_sent_hash = Some(h);
-        send_item(&outlet, item, &upload_gen, &stopping, &notice);
+        send_item(&outlet, item, &upload_gen, &stopping, &notice, &progress);
     }
 }
 
@@ -434,6 +543,7 @@ fn send_item(
     upload_gen: &Arc<AtomicU64>,
     stopping: &Arc<AtomicBool>,
     notice: &Notice,
+    progress: &ProgressCb,
 ) {
     match item {
         ClipItem::Text(text) if text.len() <= MAX_TEXT_BYTES => {
@@ -451,7 +561,7 @@ fn send_item(
             log::info("clip", format!("sent image DIB ({} bytes)", dib.len()));
         }
         ClipItem::Files(paths) => {
-            send_files_async(outlet, paths, None, upload_gen, stopping, notice);
+            send_files_async(outlet, paths, None, upload_gen, stopping, notice, progress);
         }
         _ => {}
     }
@@ -464,16 +574,24 @@ fn send_files_async(
     upload_gen: &Arc<AtomicU64>,
     stopping: &Arc<AtomicBool>,
     notice: &Notice,
+    progress: &ProgressCb,
 ) {
     let id = upload_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let (outlet, upload_gen, stopping, notice) =
-        (outlet.clone(), upload_gen.clone(), stopping.clone(), notice.clone());
+    let (outlet, upload_gen, stopping, notice, progress) =
+        (outlet.clone(), upload_gen.clone(), stopping.clone(), notice.clone(), progress.clone());
     thread::spawn(move || {
         match collect_files(&paths) {
             Ok((roots, entries, total)) if !entries.is_empty() => {
                 let file_count = entries.iter().filter(|e| !e.dir).count();
                 log::info("clip", format!("sending {file_count} file(s) ({total} bytes, drop={drop_at:?})"));
                 (notice)(tf("正在同步 {} 个文件…", &[&file_count]));
+                (progress)(TransferProgress {
+                    dir: TransferDir::Sending,
+                    files: file_count,
+                    done_bytes: 0,
+                    total_bytes: total,
+                    active: true,
+                });
                 let meta_entries: Vec<Value> = entries
                     .iter()
                     .map(|e| json!({"path": e.rel, "dir": e.dir, "size": e.size}))
@@ -489,6 +607,8 @@ fn send_files_async(
                 outlet.send(b'C', &begin);
 
                 let mut buf = vec![0u8; CHUNK_SIZE];
+                let mut sent_bytes: u64 = 0;
+                let mut last_report = Instant::now();
                 for (index, entry) in entries.iter().enumerate() {
                     if entry.dir {
                         continue;
@@ -499,6 +619,13 @@ fn send_files_async(
                             || outlet.is_closed()
                             || upload_gen.load(Ordering::SeqCst) != id
                         {
+                            (progress)(TransferProgress {
+                                dir: TransferDir::Sending,
+                                files: file_count,
+                                done_bytes: sent_bytes,
+                                total_bytes: total,
+                                active: false,
+                            });
                             return;
                         }
                         while outlet.bulk_queued() > 32
@@ -516,6 +643,17 @@ fn send_files_async(
                         chunk.extend_from_slice(&(index as u32).to_be_bytes());
                         chunk.extend_from_slice(&buf[..n]);
                         outlet.send_bulk(b'D', &chunk);
+                        sent_bytes = sent_bytes.saturating_add(n as u64).min(total);
+                        if last_report.elapsed() >= Duration::from_millis(120) {
+                            last_report = Instant::now();
+                            (progress)(TransferProgress {
+                                dir: TransferDir::Sending,
+                                files: file_count,
+                                done_bytes: sent_bytes,
+                                total_bytes: total,
+                                active: true,
+                            });
+                        }
                     }
                 }
                 if !stopping.load(Ordering::SeqCst)
@@ -527,11 +665,20 @@ fn send_files_async(
                     end.extend_from_slice(&id.to_be_bytes());
                     outlet.send_bulk(b'C', &end);
                     log::info("clip", format!("finished sending {file_count} file(s)"));
+                    (progress)(TransferProgress {
+                        dir: TransferDir::Sending,
+                        files: file_count,
+                        done_bytes: total,
+                        total_bytes: total,
+                        active: false,
+                    });
                     if drop_at.is_some() {
                         (notice)(tf("已拖入 {} 个文件", &[&file_count]));
                     } else {
                         (notice)(tf("已同步 {} 个文件，可直接粘贴", &[&file_count]));
                     }
+                } else {
+                    (progress)(TransferProgress { dir: TransferDir::Sending, files: 0, done_bytes: 0, total_bytes: 0, active: false });
                 }
             }
             Ok(_) => {}

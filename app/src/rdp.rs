@@ -1,10 +1,15 @@
 //! 原生 RDP（远程桌面协议）快捷接入：在任意电脑的「远程地址」填入 rdp://localhost:3393 或 rdp://用户名@主机:端口，
 //! 点击卡片或悬浮条即可跳过系统配置弹窗直接连入，自动复用 Windows 凭据管理器里保存的密码，并遵循该电脑的窗口/全屏设置。
-use crate::log;
-use std::collections::HashMap;
+use crate::{Event, Notify, log};
+use std::collections::{BTreeMap, HashMap};
 #[cfg(windows)]
 use std::fs;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RdpTarget {
@@ -54,6 +59,97 @@ pub fn build_rdp_file(target: &RdpTarget, full: bool, size: (u32, u32)) -> Strin
         lines.push(format!("username:s:{user}"));
     }
     lines.join("\r\n") + "\r\n"
+}
+
+/// 探测 RDP 目标的 TCP 端口是否可达（未写端口时默认 3389）。
+pub fn probe_address(address: &str, timeout: Duration) -> bool {
+    let host_port = if address.contains(':') && (!address.starts_with('[') || address.contains("]:")) {
+        address.to_string()
+    } else {
+        format!("{address}:3389")
+    };
+    let Ok(addrs) = host_port.to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs.take(2) {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 后台定期对配置了 `rdp://` 的节点做轻量 TCP 端口探测，断线/关机时及时在界面标红。
+pub struct Probe {
+    targets: Arc<Mutex<BTreeMap<String, String>>>,
+    stopping: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Probe {
+    pub fn start(notify: Notify) -> Self {
+        let targets: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let (t, s, w) = (targets.clone(), stopping.clone(), wake.clone());
+        let handle = thread::spawn(move || {
+            let mut last: Option<BTreeMap<String, bool>> = None;
+            let mut last_gen = 0u64;
+            while !s.load(Ordering::SeqCst) {
+                let snap = t.lock().unwrap().clone();
+                if snap.is_empty() {
+                    if last.as_ref().is_some_and(|m| !m.is_empty()) {
+                        last = Some(BTreeMap::new());
+                        notify(Event::RdpStatus(BTreeMap::new()));
+                    }
+                } else {
+                    let mut status = BTreeMap::new();
+                    for (side, addr) in &snap {
+                        if s.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        status.insert(side.clone(), probe_address(addr, Duration::from_millis(850)));
+                    }
+                    if last.as_ref() != Some(&status) {
+                        last = Some(status.clone());
+                        notify(Event::RdpStatus(status));
+                    }
+                }
+                let (lock, cv) = &*w;
+                let g = lock.lock().unwrap();
+                let wait = if snap.is_empty() { Duration::from_secs(60) } else { Duration::from_secs(5) };
+                let (g2, _) = cv.wait_timeout_while(g, wait, |cur| *cur == last_gen && !s.load(Ordering::SeqCst)).unwrap();
+                last_gen = *g2;
+                drop(g2);
+            }
+        });
+        Self { targets, stopping, wake, handle: Some(handle) }
+    }
+
+    pub fn set_targets(&self, map: BTreeMap<String, String>) {
+        let mut guard = self.targets.lock().unwrap();
+        if *guard == map {
+            return;
+        }
+        *guard = map;
+        drop(guard);
+        let (lock, cv) = &*self.wake;
+        *lock.lock().unwrap() += 1;
+        cv.notify_all();
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let (lock, cv) = &*self.wake;
+        *lock.lock().unwrap() += 1;
+        cv.notify_all();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -278,5 +374,15 @@ mod tests {
         assert_eq!(b, RdpTarget { address: "10.0.0.50:3389".into(), user: None });
         assert!(parse("https://example.com").is_none());
         assert!(parse("rdp://bad\nhost").is_none());
+    }
+
+    #[test]
+    fn probes_tcp_reachability_accurately() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let text = format!("127.0.0.1:{}", addr.port());
+        assert!(probe_address(&text, Duration::from_millis(500)));
+        drop(listener);
+        assert!(!probe_address(&text, Duration::from_millis(300)));
     }
 }
