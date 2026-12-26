@@ -4,7 +4,7 @@
 use crate::lan::shout;
 use crate::lang::t;
 use crate::settings::{is_side, side_id};
-use crate::{Event, Notify, code, link};
+use crate::{Event, Notify, code, link, log};
 use serde_json::{Value, json};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 47656;
@@ -164,6 +164,7 @@ struct Shared {
 pub struct Pair {
     shared: Arc<Shared>,
     address: SocketAddr,
+    handles: Vec<JoinHandle<()>>,
 }
 
 fn new_digits() -> String {
@@ -182,12 +183,13 @@ impl Pair {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, address.port()))?;
         socket.set_broadcast(true)?;
         socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        log::info("pair", format!("started on tcp+udp {address} (name='{}', side={})", offer.name, offer.side));
         let inside = Inside { digits: new_digits(), wrong: 0, found: HashMap::new() };
         let shared = Arc::new(Shared { offer, inside: Mutex::new(inside), notify, stopping: AtomicBool::new(false) });
         let (finder, answerer) = (shared.clone(), shared.clone());
-        thread::spawn(move || finder.find(&socket, address.port(), to));
-        thread::spawn(move || answerer.answer(&listener));
-        Ok(Self { shared, address })
+        let h1 = thread::spawn(move || finder.find(&socket, address.port(), to));
+        let h2 = thread::spawn(move || answerer.answer(&listener));
+        Ok(Self { shared, address, handles: vec![h1, h2] })
     }
 
     pub fn digits(&self) -> String {
@@ -215,17 +217,34 @@ impl Pair {
 impl Drop for Pair {
     fn drop(&mut self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
-        // 连自己一下，让等待的线程醒来并放开端口
+        // 同时唤醒 TCP 和 UDP 线程并等待退出，确保端口立刻释放
         let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], self.address.port())), Duration::from_millis(300));
+        if let Ok(sock) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
+            let _ = sock.send_to(&[], (Ipv4Addr::LOCALHOST, self.address.port()));
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+        log::info("pair", format!("stopped on {}", self.address));
     }
 }
 
 impl Shared {
     fn call(&self, address: SocketAddr, digits: &str) -> Result<Outcome, String> {
         const NO_ANSWER: &str = "连不上那台电脑，请看看它的防火墙有没有允许 ShibaFlip";
-        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(4)).map_err(|_| t(NO_ANSWER))?;
-        let key = agree(&mut stream, digits, true).map_err(|_| t("对方没有回应，请在那台电脑上重新打开配对窗口"))?;
-        trade(stream, &key, &self.offer).map_err(|_| t("数字不对，请输入那台电脑上现在显示的数字").into())
+        log::info("pair", format!("calling {address}"));
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(4)).map_err(|err| {
+            log::warn("pair", format!("tcp connect {address} failed: {err}"));
+            t(NO_ANSWER)
+        })?;
+        let key = agree(&mut stream, digits, true).map_err(|err| {
+            log::warn("pair", format!("spake2 agree with {address} failed: {err}"));
+            t("对方没有回应，请在那台电脑上重新打开配对窗口")
+        })?;
+        trade(stream, &key, &self.offer).map_err(|err| {
+            log::warn("pair", format!("offer trade with {address} failed: {err}"));
+            t("数字不对，请输入那台电脑上现在显示的数字").into()
+        })
     }
 
     fn answer(&self, listener: &TcpListener) {
@@ -237,21 +256,28 @@ impl Shared {
                 thread::sleep(Duration::from_millis(100));
                 continue;
             };
+            let peer = stream.peer_addr().map_or_else(|_| "unknown".into(), |a| a.to_string());
             let digits = {
                 let inside = self.inside.lock().unwrap();
                 if inside.wrong >= MAX_WRONG {
+                    log::warn("pair", format!("rejecting {peer}: max wrong attempts reached"));
                     continue;
                 }
                 inside.digits.clone()
             };
-            let Ok(key) = agree(&mut stream, &digits, false) else { continue };
+            let Ok(key) = agree(&mut stream, &digits, false) else {
+                log::warn("pair", format!("spake2 agree failed from {peer}"));
+                continue;
+            };
             match reply(stream, &key, &self.offer) {
                 Ok(outcome) => {
+                    log::info("pair", format!("paired with {peer} -> me={} other={}", outcome.side, outcome.other));
                     if !self.stopping.load(Ordering::SeqCst) {
                         (self.notify)(Event::Paired(Ok(outcome)));
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    log::warn("pair", format!("pairing failed from {peer}: {err}"));
                     let mut inside = self.inside.lock().unwrap();
                     (inside.digits, inside.wrong) = (new_digits(), inside.wrong + 1);
                     drop(inside);
@@ -272,6 +298,7 @@ impl Shared {
                 shout(socket, hello.as_bytes(), to);
             }
             let heard = match socket.recv_from(&mut buffer) {
+                Ok((0, _)) => None,
                 Ok((length, sender)) => hear(&buffer[..length], sender).filter(|(id, _)| *id != me),
                 Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => None,
                 Err(_) => {
@@ -279,6 +306,9 @@ impl Shared {
                     None
                 }
             };
+            if self.stopping.load(Ordering::SeqCst) {
+                break;
+            }
             let mut inside = self.inside.lock().unwrap();
             let before = inside.found.len();
             inside.found.retain(|_, (_, time)| time.elapsed() < Duration::from_secs(7));
@@ -289,6 +319,7 @@ impl Shared {
                 // 同一台电脑可能从几块网卡喊过来，用先听到的那个地址
                 let entry = inside.found.entry(id).or_insert_with(|| {
                     changed = true;
+                    log::info("pair", format!("discovered peer '{}' at {}", found.name, found.address));
                     (found, Instant::now())
                 });
                 entry.1 = Instant::now();

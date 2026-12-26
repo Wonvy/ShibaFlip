@@ -59,6 +59,7 @@ impl KeyFilter {
             let shortcut = match key {
                 0x30..=0x39 => Some(Shortcut::Number(key - 0x30)),
                 0x0D => Some(Shortcut::Full),
+                0x25 | 0x27 => Some(Shortcut::NextScreen),
                 _ => None,
             };
             if let Some(shortcut) = shortcut {

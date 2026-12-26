@@ -4,10 +4,10 @@
 //! 每条消息：1 字节种类 + 4 字节长度 + 内容，切成小段加密发送。
 use crate::code;
 use snow::{Builder, StatelessTransportState};
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -65,9 +65,18 @@ fn secure(stream: &mut TcpStream, pair_code: &str, server: bool) -> io::Result<S
     state.into_stateless_transport_mode().map_err(noise)
 }
 
+struct Queue {
+    /// 高优先级：键鼠、视频帧、音频、控制与文本剪贴板。
+    high: VecDeque<Vec<u8>>,
+    /// 低优先级：大文件剪贴板分片，绝不阻塞实时键鼠/音视频。
+    bulk: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
 struct Shared {
     stream: TcpStream,
-    sender: Mutex<Option<Sender<Vec<u8>>>>,
+    queue: Mutex<Queue>,
+    wake: Condvar,
 }
 
 /// 发送的一头，可以复制到各个线程里用。
@@ -75,23 +84,48 @@ struct Shared {
 pub struct Outlet(Arc<Shared>);
 
 impl Outlet {
-    pub fn send(&self, kind: u8, payload: &[u8]) {
+    fn pack(kind: u8, payload: &[u8]) -> Vec<u8> {
         let mut message = Vec::with_capacity(payload.len() + 5);
         message.push(kind);
         message.extend((payload.len() as u32).to_be_bytes());
         message.extend(payload);
-        if let Some(sender) = &*self.0.sender.lock().unwrap() {
-            let _ = sender.send(message);
+        message
+    }
+
+    pub fn send(&self, kind: u8, payload: &[u8]) {
+        let mut queue = self.0.queue.lock().unwrap();
+        if !queue.closed {
+            queue.high.push_back(Self::pack(kind, payload));
+            self.0.wake.notify_one();
         }
     }
 
+    /// 低优先级发送（用于文件分片），在高优先级队列空闲时发出。
+    pub fn send_bulk(&self, kind: u8, payload: &[u8]) {
+        let mut queue = self.0.queue.lock().unwrap();
+        if !queue.closed {
+            queue.bulk.push_back(Self::pack(kind, payload));
+            self.0.wake.notify_one();
+        }
+    }
+
+    /// 低优先级队列当前积压条数，方便文件发送线程做背压限速。
+    pub fn bulk_queued(&self) -> usize {
+        self.0.queue.lock().unwrap().bulk.len()
+    }
+
     pub fn close(&self) {
-        self.0.sender.lock().unwrap().take();
+        let mut queue = self.0.queue.lock().unwrap();
+        queue.closed = true;
+        queue.high.clear();
+        queue.bulk.clear();
+        self.0.wake.notify_all();
+        drop(queue);
         let _ = self.0.stream.shutdown(Shutdown::Both);
     }
 
     pub fn is_closed(&self) -> bool {
-        self.0.sender.lock().unwrap().is_none()
+        self.0.queue.lock().unwrap().closed
     }
 }
 
@@ -106,14 +140,25 @@ pub struct Inlet {
     waiting: Vec<u8>,
 }
 
-fn write_all(mut stream: TcpStream, noise: Arc<StatelessTransportState>, messages: Receiver<Vec<u8>>) {
+fn write_all(mut stream: TcpStream, noise: Arc<StatelessTransportState>, shared: Arc<Shared>) {
     let (mut nonce, mut sealed) = (0, vec![0; PIECE + TAG]);
     let ping = [PING, 0, 0, 0, 0];
     loop {
-        let message = match messages.recv_timeout(PING_EVERY) {
-            Ok(message) => message,
-            Err(RecvTimeoutError::Timeout) => ping.to_vec(),
-            Err(RecvTimeoutError::Disconnected) => break,
+        let message = {
+            let mut queue = shared.queue.lock().unwrap();
+            if queue.high.is_empty() && queue.bulk.is_empty() && !queue.closed {
+                let (guard, _) = shared.wake.wait_timeout(queue, PING_EVERY).unwrap();
+                queue = guard;
+            }
+            if let Some(msg) = queue.high.pop_front() {
+                msg
+            } else if let Some(msg) = queue.bulk.pop_front() {
+                msg
+            } else if queue.closed {
+                break;
+            } else {
+                ping.to_vec()
+            }
         };
         for piece in message.chunks(PIECE) {
             let Ok(length) = noise.write_message(nonce, piece, &mut sealed) else { return };
@@ -130,10 +175,15 @@ fn write_all(mut stream: TcpStream, noise: Arc<StatelessTransportState>, message
 pub fn open(mut stream: TcpStream, pair_code: &str, server: bool, limit: usize) -> io::Result<(Outlet, Inlet)> {
     let noise = Arc::new(secure(&mut stream, pair_code, server)?);
     stream.set_read_timeout(Some(SILENCE))?;
-    let (sender, receiver) = channel();
     let (writer, reader, state) = (stream.try_clone()?, stream.try_clone()?, noise.clone());
-    thread::spawn(move || write_all(writer, state, receiver));
-    let outlet = Outlet(Arc::new(Shared { stream, sender: Mutex::new(Some(sender)) }));
+    let shared = Arc::new(Shared {
+        stream,
+        queue: Mutex::new(Queue { high: VecDeque::new(), bulk: VecDeque::new(), closed: false }),
+        wake: Condvar::new(),
+    });
+    let worker_shared = shared.clone();
+    thread::spawn(move || write_all(writer, state, worker_shared));
+    let outlet = Outlet(shared);
     let inlet =
         Inlet { stream: reader, noise, outlet: outlet.clone(), limit, nonce: 0, packet: vec![], waiting: vec![] };
     Ok((outlet, inlet))

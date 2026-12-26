@@ -45,6 +45,21 @@ fn switch_once(side: &str) -> String {
 }
 
 fn main() {
+    shibaflip::log::init();
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed");
+        shibaflip::log::error("panic", format!("thread '{name}' panicked: {info}"));
+    }));
+    shibaflip::log::info(
+        "app",
+        format!(
+            "starting ShibaFlip v{} ({}/{})",
+            shibaflip::update::VERSION,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    );
     let words: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     lang::choose(&Settings::load(&Settings::default_path()).language, &lang::folder());

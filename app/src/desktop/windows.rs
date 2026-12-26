@@ -1,6 +1,7 @@
 //! Windows：快速截屏（DXGI），不行时用普通截屏（GDI）；SendInput 模拟键鼠。
 use super::{Desktop, Grabber, Injector};
 use crate::geometry::Area;
+use crate::log;
 use crate::picture::Image;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -72,9 +73,14 @@ impl Grabber for WindowsGrabber {
     fn grab(&mut self, area: Area, must: bool) -> Result<Option<Image>, String> {
         if self.fast && Instant::now() >= self.retry {
             match self.grab_fast(area, must) {
-                Ok(image) => return Ok(image),
-                Err(_) => {
+                Ok(Some(image)) => return Ok(Some(image)),
+                Ok(None) if !must => return Ok(None),
+                Ok(None) => {
+                    // 刚连接或刚切到静止的副屏时，DXGI 可能暂时超时无新帧；立即用 GDI 抓首帧避免黑屏或切屏卡住
+                }
+                Err(err) => {
                     // 分辨率变化、锁屏等：先用普通截屏，过一会儿再试
+                    log::warn("capture", format!("DXGI grab failed on {area:?}: {err}"));
                     self.duplicator = None;
                     self.retry = Instant::now() + Duration::from_secs(2);
                 }
@@ -280,13 +286,19 @@ impl WindowsInjector {
 impl Injector for WindowsInjector {
     fn move_to(&mut self, x: i32, y: i32) {
         real_pixels();
-        let metric = |index| unsafe { GetSystemMetrics(index) };
-        let whole = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(metric);
-        let along = |at: i32, start: i32, length: i32| {
-            ((at - start) as f64 * 65535.0 / (length - 1).max(1) as f64).round() as i32
-        };
-        let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        Self::mouse(along(x, whole[0], whole[2]), along(y, whole[1], whole[3]), 0, flags);
+        // SetCursorPos 在多显示器（含负坐标副屏、不同 DPI 缩放）下严格按物理像素定位，
+        // 比 SendInput 虚拟桌面 0..65535 归一化更精准；成功后再补一个相对 0 移动事件触发悬停监听
+        if unsafe { SetCursorPos(x, y) }.is_ok() {
+            Self::mouse(0, 0, 0, MOUSEEVENTF_MOVE);
+        } else {
+            let metric = |index| unsafe { GetSystemMetrics(index) };
+            let whole = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(metric);
+            let along = |at: i32, start: i32, length: i32| {
+                ((at - start) as f64 * 65536.0 / length.max(1) as f64 + 0.5).floor() as i32
+            };
+            let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            Self::mouse(along(x, whole[0], whole[2]), along(y, whole[1], whole[3]), 0, flags);
+        }
     }
 
     fn button(&mut self, number: u8, down: bool) {
@@ -350,12 +362,14 @@ mod tests {
     #[test]
     fn both_ways_of_capturing_agree_on_size() {
         let list = screens();
-        let Some(area) = list.first().copied() else { return };
-        for fast in [true, false] {
-            // 锁屏时截不了屏，这不算软件的错
-            if let Ok(Some(image)) = WindowsDesktop.grabber(fast).grab(area, true) {
-                assert_eq!((image.width as i32, image.height as i32), (area.width, area.height));
-                assert_eq!(image.data.len(), image.width * image.height * 4);
+        for area in list {
+            for fast in [true, false] {
+                // 锁屏时截不了屏，这不算软件的错；非锁屏时即使副屏静止，must=true 也必须立即返回首帧
+                if let Ok(found) = WindowsDesktop.grabber(fast).grab(area, true) {
+                    let image = found.expect("must=true should return an initial frame immediately");
+                    assert_eq!((image.width as i32, image.height as i32), (area.width, area.height));
+                    assert_eq!(image.data.len(), image.width * image.height * 4);
+                }
             }
         }
     }

@@ -1,55 +1,33 @@
-**两台电脑都要手动装一次 0.4.0**，之后软件会自己提醒更新。旧版和新版之间连不上。
-
-**更容易连接**
-
-- 新手引导：两台电脑都打开软件，点一下找到的电脑，输入它屏幕上的六位数字就连上了，不用再抄配对码、选字母
-- 配对码可以复制和粘贴了
-- 电脑时间不准、字母重复时，会提示或自动处理
-
 **新功能**
 
-- Mac 版，Intel 和 Apple 芯片都能用，需要 macOS 13 或更新
-- 在线更新：弹窗显示更新说明，可以以后再说，也可以跳过
-- 中文和英文界面；可以导出语言文件，翻译后再导入
-- 浅色和深色外观，默认跟随系统
-- 电脑和显示器可以拖动排序，切换、预览和菜单有动画
+- **跨屏拖拽传文件（Windows）**：拖着文件悬停到悬浮条目标电脑上自动切换画面，移到对方任意桌面/文件夹/聊天窗松手即自动传输并粘贴；也可直接把文件松手到悬浮条对应字母上同步至对方剪贴板
+- **实时声音同步（Windows）**：通过 WASAPI 环回采集实时同步对方系统声音，自动静音抑制，右键悬浮条可随时开关“声音”
+- **双向剪贴板与文件共享（Windows）**：支持跨电脑直接复制粘贴文本、图片截图以及文件/文件夹（单次最高 256 MB），走低优先级加密队列不卡顿键鼠和 60 FPS 画面
+- **主窗口实时屏幕预览 & 焕新设置页**：主窗口每张电脑卡片实时显示本机与在线电脑的屏幕缩略图；设置窗口重构为三大分组卡片（电脑与显示器、局域网与远程、偏好设置），整齐直观
+- **全新图标与悬浮条交互**：更新全平台应用与窗口图标（Windows / macOS）；悬浮条悬停字母时卡片从中心平滑放大弹出
+- **运行日志**：自动写入 `~/.shibaflip.log`（超 2 MB 自动轮转，不记录配对码），设置页新增“日志”按钮一键打开排查
 
-**Mac 第一次打开**
+**修复与优化**
 
-解压后把 ShibaFlip 拖进"应用程序"再打开。它没有苹果的认证，会被拦下一次：到"系统设置 → 隐私与安全性"，点"仍要打开"。要让这台 Mac 被操作，还要打开"屏幕录制"和"辅助功能"。每次更新后，这两项可能要重新打开。
-
-**使用前请知道**
-
-- 还没有在两台真实电脑之间试过；切换显示器接口和盒子也没有实测
-- 没有声音、剪贴板和传文件；锁屏和管理员确认窗口看不到
-- 程序没有数字签名，Windows 可能提示"未知发布者"
-- 防火墙询问时，允许"专用网络"；Mac 询问能否查找本地网络上的设备时，选"允许"。否则两台电脑互相找不到
+- **多屏鼠标精度与防闪退加固**：改用 `SetCursorPos` 精准映射负数坐标/多显示器鼠标位置；远程画面增量补丁严格边界校验、跨显示器搬移窗口复用 GL 上下文并加入全局 panic 日志捕获，彻底消除偶发闪退
+- **彻底防止无限嵌套**：远程窗口启用 `WDA_EXCLUDEFROMCAPTURE` 排除截屏捕获，双向互连时自动断开反向窗口
+- **双屏 + 单屏切换优化**：修复 DXGI 副屏静止时切屏卡死问题；右键菜单、远程右上角多屏小条与 `Ctrl+Alt+←/→` 支持切换对方多屏或将单屏远程窗口移到本机另一块显示器
+- **局域网连接稳定性**：修复配对或保存设置后端口未释放导致 `AddrInUse` 离线的问题；增加子网定向广播绕开 TUN/VPN 虚拟网卡对 `255.255.255.255` 的劫持
 
 <!-- English -->
 
-**Install 0.4.0 by hand once on every computer.** After that ShibaFlip tells you about updates. Older versions cannot connect to this one.
-
-**Easier to connect**
-
-- Beginner guide: open ShibaFlip on both computers, click the one it finds and type the six digits on its screen. No code to copy, no letters to choose
-- The pairing code can be copied and pasted
-- Wrong clocks are reported, and duplicate letters are fixed automatically
-
 **New**
 
-- Mac version for Intel and Apple chips, macOS 13 or later
-- Online updates with release notes. You can wait or skip a version
-- Chinese and English. Export a language file, translate it and import it
-- Light and dark themes, following the system by default
-- Drag computers and monitors to reorder them. Switching, previews and menus are animated
+- **Cross-Screen Drag-and-Drop File Transfer (Windows)**: Drag files onto any PC badge on the floating bar to auto-switch to its screen, aim directly over a folder, desktop, or chat window on the remote PC, and drop to transfer and paste automatically
+- **Real-Time Audio Sync (Windows)**: Streams system audio via WASAPI loopback (48 kHz stereo PCM with silence suppression) and adds a Sound toggle to the floating bar menu
+- **Bidirectional Clipboard & File Copy/Paste (Windows)**: Copy and paste text, screenshots, and files/folders (up to 256 MB) directly between PCs over a low-priority encrypted queue without stuttering video or input
+- **Live Screen Preview Cards & Organized Settings**: Main window cards now display live thumbnails of your local and paired screens; Settings is reorganized into three crisp card sections (Computers & Monitors, Network & Remote, Preferences)
+- **New App Icon & Center-Zoom Bar**: Updated icons across Windows and macOS; hovering over floating bar badges smoothly scales them outward from the center
+- **Troubleshooting Logs**: Rolling log file at `~/.shibaflip.log` (never logs pairing codes) with a one-click **Log** button in Settings
 
-**First start on a Mac**
+**Fixes & Improvements**
 
-Unzip, move ShibaFlip to Applications and open it. It is not notarised by Apple, so macOS blocks it once: go to System Settings → Privacy & Security and click Open Anyway. To let others control this Mac, also turn on Screen Recording and Accessibility. You may have to turn these on again after each update.
-
-**Good to know**
-
-- Not yet tried between two real computers. Monitor input switching and the box are untested too
-- No sound, clipboard or file transfer. Lock screens and administrator prompts are not visible
-- The program is not signed, so Windows may warn about an unknown publisher
-- If the firewall asks, allow private networks. If a Mac asks to find devices on local networks, allow it. Otherwise the computers cannot find each other
+- **Multi-Monitor Cursor Accuracy & Crash Hardening**: Switched Windows cursor injection to exact `SetCursorPos` across mixed/negative-coordinate monitors; added bounds checks on video delta patches, single-context window relocation, deferred viewport actions, and a global panic log hook
+- **Anti-Nesting Protection**: Remote view windows are excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), and mutual remote loops automatically close the reverse window
+- **Multi-Monitor & Single-Monitor Switching**: Fixed DXGI stall when switching to an idle secondary display; right-click menu, top-right display switcher pill, and `Ctrl+Alt+←/→` switch remote displays or move a single-screen remote view to your next local monitor
+- **LAN Discovery & Reconnect Reliability**: Fixed `AddrInUse` port-release races when restarting LAN/Host after pairing, and added subnet-directed broadcasts to bypass VPN/TUN capture of `255.255.255.255`

@@ -112,7 +112,24 @@ impl App {
             }
             Ok(outcome) => {
                 let now = &mut self.settings;
+                let old_side = now.this_pc.clone();
                 (now.lan_code, now.this_pc) = (outcome.code, outcome.side);
+                if old_side != now.this_pc {
+                    // 本机代号变化时（例如从 A 改成 B），把原本属于本机的显示器接口配置同步挪到新代号，
+                    // 避免点击对方的旧代号时误触发本机 DDC/CI 切屏而打不开远程画面
+                    for sides in now.inputs.values_mut() {
+                        if let Some(input) = sides.remove(&old_side) {
+                            sides.entry(now.this_pc.clone()).or_insert(input);
+                        }
+                    }
+                }
+                log::info(
+                    "pair",
+                    format!(
+                        "applied pairing outcome: side {} -> {}, other={}, peer_ip={}",
+                        old_side, now.this_pc, outcome.other, outcome.address
+                    ),
+                );
                 now.names = outcome.names;
                 now.count = now.fit_count([].iter());
                 (now.remote, now.guided) = (guide.remote, true);

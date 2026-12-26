@@ -2,13 +2,13 @@
 use crate::desktop::{Desktop, Injector};
 use crate::link::{self, Inlet, Outlet};
 use crate::picture::Compressor;
-use crate::{Event, Notify};
+use crate::{Event, Notify, audio, clipboard, log};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MAX_SESSIONS: usize = 12;
@@ -27,6 +27,8 @@ struct Wanted {
 struct Session {
     outlet: Outlet,
     wanted: Mutex<Wanted>,
+    /// 当前实际正在发送的那块显示器的物理像素区域，保证鼠标坐标和画面严格一一对应。
+    active_area: Mutex<Option<crate::geometry::Area>>,
     credit: Mutex<usize>,
     ready: Condvar,
 }
@@ -45,7 +47,11 @@ impl Session {
             wanted.fps = number(fps, 0.2, 120.0)?;
         }
         if let Some(screen) = message.get("screen") {
-            wanted.screen = number(screen, 0.0, 15.0)? as usize;
+            let next = number(screen, 0.0, 15.0)? as usize;
+            if next != wanted.screen {
+                log::info("host", format!("switching captured display {} -> {}", wanted.screen, next));
+            }
+            wanted.screen = next;
         }
         wanted.version += 1;
         *self.wanted.lock().unwrap() = wanted;
@@ -55,10 +61,13 @@ impl Session {
     fn operate(&self, message: &Value, input: &mut dyn Injector, desktop: &dyn Desktop) -> Option<()> {
         if let Some(at) = message.get("m") {
             let (x, y) = (number(&at[0], 0.0, 1.0)?, number(&at[1], 0.0, 1.0)?);
-            let areas = desktop.screens();
-            let screen = self.wanted.lock().unwrap().screen;
-            if let Some(area) = areas.get(screen.min(areas.len().saturating_sub(1))) {
-                let along = |start: i32, length: i32, at: f64| start + (at * (length - 1) as f64).round() as i32;
+            let area = (*self.active_area.lock().unwrap()).or_else(|| {
+                let areas = desktop.screens();
+                let screen = self.wanted.lock().unwrap().screen;
+                areas.get(screen.min(areas.len().saturating_sub(1))).copied()
+            });
+            if let Some(area) = area {
+                let along = |start: i32, length: i32, at: f64| start + (at * (length - 1).max(0) as f64).round() as i32;
                 input.move_to(along(area.x, area.width, x), along(area.y, area.height, y));
             }
         }
@@ -105,6 +114,7 @@ impl Session {
                 }
                 let wanted = *self.wanted.lock().unwrap();
                 let screen = wanted.screen.min(areas.len().saturating_sub(1));
+                *self.active_area.lock().unwrap() = areas.get(screen).copied();
                 let whole = blocked || version != wanted.version;
                 let image = areas.get(screen).and_then(|area| grabber.grab(*area, whole).ok());
                 let Some(image) = image else {
@@ -121,6 +131,7 @@ impl Session {
                 }
                 if announced != Some((screen, areas.len())) {
                     announced = Some((screen, areas.len()));
+                    log::info("host", format!("streaming display {}/{} ({:?})", screen + 1, areas.len(), areas.get(screen)));
                     self.outlet.send(b'J', json!({"screen": screen, "screens": areas.len()}).to_string().as_bytes());
                 }
                 let message = image.and_then(|image| compressor.next(image.shrink(wanted.size), whole))
@@ -157,14 +168,29 @@ impl Shared {
     }
 
     fn serve(self: &Arc<Self>, stream: TcpStream) {
-        // 配对码不对会在这里失败，对方什么也看不到
-        let Ok((outlet, mut inlet)) = link::open(stream, &self.code, true, 65536) else { return };
+        let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+        let peer = stream.peer_addr().map_or_else(|_| "unknown".into(), |a| a.to_string());
+        // 配对码不对会在这里失败，对方什么也看不到（32 MB 上限用于剪贴板图片）
+        let (outlet, mut inlet) = match link::open(stream, &self.code, true, 32 << 20) {
+            Ok(pair) => pair,
+            Err(err) => {
+                log::warn("host", format!("handshake failed from {peer}: {err}"));
+                return;
+            }
+        };
         let Ok((b'J', first)) = inlet.receive() else { return };
         let Ok(first) = serde_json::from_slice::<Value>(&first) else { return };
         let operator = first["mode"] == "view"; // 其他的只能看小画面
+        let want_audio = operator && first["audio"].as_bool() == Some(true);
+        let want_clip = operator && first["clip"].as_bool() == Some(true);
+        log::info(
+            "host",
+            format!("session opened from {peer} (mode={}, audio={want_audio}, clip={want_clip})", if operator { "view" } else { "peek" }),
+        );
         let session = Arc::new(Session {
             outlet: outlet.clone(),
             wanted: Mutex::new(Wanted { size: (1920, 1080), fps: 30.0, screen: 0, version: 0 }),
+            active_area: Mutex::new(None),
             credit: Mutex::new(CREDIT),
             ready: Condvar::new(),
         });
@@ -173,33 +199,104 @@ impl Shared {
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.sessions.lock().unwrap().insert(id, (outlet.clone(), operator));
+        if operator && let Some(ip) = peer_ip {
+            (self.notify)(Event::Operating(ip));
+        }
         self.viewers();
         if self.stopping.load(Ordering::SeqCst) {
             outlet.close();
         }
+        let audio_enabled = Arc::new(AtomicBool::new(want_audio));
+        let _capturer = if operator && first["audio"].is_boolean() {
+            let out = outlet.clone();
+            let flag = audio_enabled.clone();
+            Some(audio::Capturer::start(move |pcm| {
+                if flag.load(Ordering::Relaxed) && !out.is_closed() {
+                    out.send(b'S', pcm);
+                }
+            }))
+        } else {
+            None
+        };
+        let clip = want_clip.then(|| {
+            let notify = self.notify.clone();
+            let drop_session = session.clone();
+            let drop_desktop = self.desktop.clone();
+            let on_drop = Arc::new(move |at: [f64; 2]| {
+                // 跨屏拖拽松手后：在后台线程把鼠标移到对应落点、点击聚焦目标文件夹/桌面/窗口并执行 Ctrl+V 粘贴（不阻塞画面传输）
+                let area = (*drop_session.active_area.lock().unwrap()).or_else(|| {
+                    let areas = drop_desktop.screens();
+                    let screen = drop_session.wanted.lock().unwrap().screen;
+                    areas.get(screen.min(areas.len().saturating_sub(1))).copied()
+                });
+                let Some(area) = area else { return };
+                let x = area.x + (at[0] * (area.width - 1).max(0) as f64).round() as i32;
+                let y = area.y + (at[1] * (area.height - 1).max(0) as f64).round() as i32;
+                let desk = drop_desktop.clone();
+                thread::spawn(move || {
+                    log::info("clip", format!("auto-pasting dropped files at ({x}, {y})"));
+                    let mut inj = desk.injector();
+                    inj.move_to(x, y);
+                    thread::sleep(Duration::from_millis(25));
+                    inj.button(1, true);
+                    thread::sleep(Duration::from_millis(20));
+                    inj.button(1, false);
+                    thread::sleep(Duration::from_millis(80));
+                    // Ctrl+V（macOS 映射时同样由 keyboard/mac 处理，Windows 为 VK_CONTROL=0x11, 'V'=0x56）
+                    let modifier = if cfg!(target_os = "macos") { 0x5B } else { 0x11 };
+                    inj.key(modifier, true);
+                    thread::sleep(Duration::from_millis(15));
+                    inj.key(0x56, true);
+                    thread::sleep(Duration::from_millis(20));
+                    inj.key(0x56, false);
+                    thread::sleep(Duration::from_millis(15));
+                    inj.key(modifier, false);
+                });
+            });
+            clipboard::Sync::start(outlet.clone(), false, Arc::new(move |msg| notify(Event::Toast(msg))), Some(on_drop))
+        });
         let (streamer, desktop) = (session.clone(), self.desktop.clone());
         let thread = thread::spawn(move || streamer.stream(&*desktop, operator));
         let mut input = self.desktop.injector();
-        while self.handle(&session, &mut inlet, &mut *input, operator).is_some() {}
+        while self.handle(&session, &mut inlet, &mut *input, operator, &audio_enabled, clip.as_ref()).is_some() {}
+        drop(clip);
+        drop(_capturer);
         input.release_all(); // 断线时松开所有按键，免得 Ctrl 之类一直按着
         outlet.close();
         session.ready.notify_all();
         let _ = thread.join();
         self.sessions.lock().unwrap().remove(&id);
         self.viewers();
+        log::info("host", format!("session closed from {peer}"));
     }
 
-    fn handle(&self, session: &Session, inlet: &mut Inlet, input: &mut dyn Injector, operator: bool) -> Option<()> {
+    fn handle(
+        &self,
+        session: &Session,
+        inlet: &mut Inlet,
+        input: &mut dyn Injector,
+        operator: bool,
+        audio_enabled: &AtomicBool,
+        clip: Option<&clipboard::Sync>,
+    ) -> Option<()> {
         let (kind, payload) = inlet.receive().ok()?;
         if kind == b'A' {
             let mut credit = session.credit.lock().unwrap();
             *credit = (*credit + 1).min(CREDIT);
             session.ready.notify_all();
+        } else if kind == b'C' || kind == b'D' {
+            if let Some(clip) = clip {
+                clip.handle(kind, &payload);
+            }
         } else if kind == b'J' {
             let message: Value = serde_json::from_slice(&payload).ok()?;
+            if let Some(on) = message.get("audio").and_then(Value::as_bool) {
+                audio_enabled.store(on, Ordering::Relaxed);
+                log::info("host", format!("remote audio toggled -> {on}"));
+            }
             if message.get("size").is_some() || message.get("screen").is_some() {
                 session.configure(&message)?;
-            } else if operator {
+            } else if operator && message.get("audio").is_none() {
                 session.operate(&message, input, &*self.desktop)?;
             }
         }
@@ -210,12 +307,14 @@ impl Shared {
 pub struct Host {
     shared: Arc<Shared>,
     address: SocketAddr,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl Host {
     pub fn start(code: &str, desktop: Arc<dyn Desktop>, notify: Notify, address: SocketAddr) -> std::io::Result<Self> {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
+        log::info("host", format!("listening on tcp {address}"));
         let shared = Arc::new(Shared {
             code: code.to_string(),
             desktop,
@@ -226,7 +325,7 @@ impl Host {
             stopping: AtomicBool::new(false),
         });
         let owner = shared.clone();
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             for stream in listener.incoming() {
                 if owner.stopping.load(Ordering::SeqCst) {
                     return;
@@ -247,7 +346,7 @@ impl Host {
                 }
             }
         });
-        Ok(Self { shared, address })
+        Ok(Self { shared, address, handle: Some(handle) })
     }
 
     pub fn port(&self) -> u16 {
@@ -261,8 +360,33 @@ impl Drop for Host {
         for (outlet, _) in self.shared.sessions.lock().unwrap().values() {
             outlet.close();
         }
-        // 连自己一下，让等待连接的线程醒来并结束
+        // 连自己一下，让等待连接的线程醒来并放开端口，再等线程退出
         let ip = if self.address.ip().is_unspecified() { IpAddr::from([127, 0, 0, 1]) } else { self.address.ip() };
         let _ = TcpStream::connect_timeout(&SocketAddr::new(ip, self.address.port()), Duration::from_millis(300));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        log::info("host", format!("stopped tcp {}", self.address));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code;
+    use crate::desktop::fake::FakeDesktop;
+
+    #[test]
+    fn restart_rebinds_same_port_immediately() {
+        let code = code::generate();
+        let desktop = Arc::new(FakeDesktop::default());
+        let first = Host::start(&code, desktop.clone(), Arc::new(|_| ()), ([127, 0, 0, 1], 0).into()).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], first.port()));
+        drop(first);
+        for _ in 0..8 {
+            let host = Host::start(&code, desktop.clone(), Arc::new(|_| ()), addr)
+                .expect("Host::drop must release TCP port synchronously");
+            drop(host);
+        }
     }
 }

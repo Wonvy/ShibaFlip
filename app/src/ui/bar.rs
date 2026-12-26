@@ -9,16 +9,18 @@ use std::time::{Duration, Instant};
 
 const BAR: &str = "ShibaFlip-bar";
 const PER_ROW: usize = 12;
-const CELL: egui::Vec2 = vec2(18.0, 14.0);
+const CELL: egui::Vec2 = vec2(20.0, 16.0);
+/// 悬浮条四周留出的透明边距，让悬停的卡片可以从中心平滑放大弹出而不被裁切。
+const PAD: f32 = 6.0;
 const PREVIEW: egui::Vec2 = vec2(320.0, 180.0);
-const MENU: egui::Vec2 = vec2(210.0, 222.0);
+const MENU: egui::Vec2 = vec2(210.0, 248.0);
 const GAP: f32 = 4.0;
 /// 弹出时从下面这么远滑上来。
 const SLIDE: f32 = 8.0;
 
 pub fn builder() -> egui::ViewportBuilder {
-    // Mac 用第一个标题当软件的名字，所以稍后再改成悬浮条自己的
-    floating(if cfg!(target_os = "macos") { "ShibaFlip" } else { BAR }).with_active(false)
+    // Mac 用第一个标题当软件的名字，所以稍后再改成悬浮条自己的；透明背景用于中心放大悬停动效
+    floating(if cfg!(target_os = "macos") { "ShibaFlip" } else { BAR }).with_active(false).with_transparent(true)
 }
 
 struct Preview {
@@ -44,6 +46,10 @@ pub struct Bar {
     hint: Option<(String, Instant)>,
     /// 深色的那一格现在画在哪里。
     block: Option<egui::Vec2>,
+    /// 拖着文件悬停在悬浮条某一格上时的计时，满 300ms 自动切到对方画面以便无缝落点。
+    file_drag: Option<(String, Instant)>,
+    preview_protected: Option<bool>,
+    menu_protected: Option<bool>,
 }
 
 #[derive(Default)]
@@ -76,9 +82,17 @@ impl Bar {
 }
 
 impl App {
-    fn bar_size(&self) -> egui::Vec2 {
+    fn pill_size(&self) -> egui::Vec2 {
         let count = self.settings.count;
         vec2(count.min(PER_ROW) as f32 * CELL.x, count.div_ceil(PER_ROW) as f32 * CELL.y)
+    }
+
+    fn pill_rect(&self) -> Rect {
+        Rect::from_min_size(pos2(PAD, PAD), self.pill_size())
+    }
+
+    fn bar_size(&self) -> egui::Vec2 {
+        self.pill_size() + vec2(PAD * 2.0, PAD * 2.0)
     }
 
     pub fn bar_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
@@ -143,16 +157,31 @@ impl App {
 
     fn cells(&self) -> Vec<(Rect, String)> {
         let cell = |(n, side)| {
-            let corner = pos2((n % PER_ROW) as f32 * CELL.x, (n / PER_ROW) as f32 * CELL.y);
+            let corner = pos2(PAD + (n % PER_ROW) as f32 * CELL.x, PAD + (n / PER_ROW) as f32 * CELL.y);
             (Rect::from_min_size(corner, CELL), side)
         };
         self.settings.ordered().into_iter().enumerate().map(cell).collect()
     }
 
     fn draw_bar(&mut self, ui: &Ui) {
-        let (painter, whole) = (ui.painter(), Rect::from_min_size(Pos2::ZERO, self.bar_size()));
-        painter.rect_filled(ui.max_rect(), 0.0, paper());
+        let (painter, whole) = (ui.painter(), self.pill_rect());
+        // 悬浮条底座阴影 + 圆角背景 + 细描边
+        painter.rect_filled(whole.expand(1.0).translate(vec2(0.0, 1.0)), 4.5, Color32::from_black_alpha(26));
+        painter.rect_filled(whole, 4.0, paper());
         let cells = self.cells();
+        let hovered = if self.bar.held.is_some() || self.bar.menu.is_some() {
+            None
+        } else if let Some((side, _)) = &self.bar.file_drag {
+            Some(side.clone())
+        } else {
+            self.side_at(mouse(ui.ctx())).or_else(|| {
+                self.bar
+                    .pointed
+                    .as_deref()
+                    .filter(|s| s.is_empty())
+                    .and_then(|_| self.bar.preview.as_ref().map(|p| p.side.clone()))
+            })
+        };
         let letters = |painter: &egui::Painter, colour| {
             for (cell, side) in &cells {
                 painter.text(cell.center(), Align2::CENTER_CENTER, side, FontId::proportional(10.0), colour);
@@ -164,11 +193,38 @@ impl App {
             let at = self.bar.block.get_or_insert(cell.min.to_vec2());
             sort::glide(ui.ctx(), at, cell.min.to_vec2());
             let block = Rect::from_min_size(at.to_pos2(), CELL);
-            painter.rect_filled(block, 0.0, ink());
-            letters(&painter.with_clip_rect(block), paper());
+            let clipped = painter.with_clip_rect(whole);
+            clipped.rect_filled(block, 3.0, ink());
+            letters(&painter.with_clip_rect(block.intersect(whole)), paper());
         }
         if self.operating > 0 {
-            painter.rect_filled(whole.with_min_y(whole.max.y - 2.0), 0.0, ALERT); // 有人正在操作这台电脑
+            painter.rect_filled(whole.with_min_y(whole.max.y - 2.0), 1.0, ALERT); // 有人正在操作这台电脑
+        }
+        painter.rect_stroke(whole, 4.0, (1.0, shade(0xD2, 0x3C)), egui::StrokeKind::Outside);
+        // 悬停卡片从中心向外平滑放大弹出，盖在相邻格上方，视觉焦点清晰
+        for (cell, side) in &cells {
+            let lit = ui
+                .ctx()
+                .animate_bool_with_time(egui::Id::unique(("bar-hover", side)), hovered.as_deref() == Some(side.as_str()), 0.14);
+            if lit <= 0.01 {
+                continue;
+            }
+            let scale = 1.0 + 0.34 * lit;
+            let popped = Rect::from_center_size(cell.center(), cell.size() * scale);
+            let active = side == self.shown();
+            let radius = 4.0 * lit;
+            painter.rect_filled(
+                popped.expand(1.0).translate(vec2(0.0, 1.5 * lit)),
+                radius + 1.0,
+                Color32::from_black_alpha((44.0 * lit) as u8),
+            );
+            let fill = if active { ink() } else { paper().lerp_to_gamma(shade(0xE8, 0x3A), lit) };
+            let text_col = if active { paper() } else { ink() };
+            painter.rect_filled(popped, radius, fill);
+            if !active {
+                painter.rect_stroke(popped, radius, (1.0, shade(0xB8, 0x58).gamma_multiply(lit)), egui::StrokeKind::Inside);
+            }
+            painter.text(popped.center(), Align2::CENTER_CENTER, side, FontId::proportional(10.0 * (1.0 + 0.25 * lit)), text_col);
         }
     }
 
@@ -178,12 +234,74 @@ impl App {
 
     fn bar_mouse(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let response = ui.interact(ui.max_rect(), ui.scope_id().with("bar"), Sense::click_and_drag());
+        let response = ui.interact(ui.max_rect(), ui.scope_id().with("bar"), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let (scale, spot) = (unit(&ctx), mouse(&ctx));
         let corner = ctx.input(|i| i.viewport().outer_rect.map_or(Pos2::ZERO, |r| r.min));
         let whole = |p: Pos2| ((p.x * scale).round() as i32, (p.y * scale).round() as i32);
         let corner_at = whole(corner);
         let cursor = || desktop::cursor().unwrap_or_else(|| whole(corner + spot.unwrap_or_default().to_vec2()));
+
+        // 跨屏文件拖拽：拖着文件悬停到悬浮条某台电脑上时，自动切到对方画面；直接松手则立即发送文件
+        let (has_hovered_files, dropped_paths): (bool, Vec<PathBuf>) = ctx.input(|i| {
+            let dropped = i
+                .raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            (!i.raw.hovered_files.is_empty(), dropped)
+        });
+        let drag_side = if has_hovered_files || !dropped_paths.is_empty() {
+            let local_spot = desktop::cursor()
+                .map(|(cx, cy)| pos2(cx as f32 / scale - corner.x, cy as f32 / scale - corner.y))
+                .or(spot);
+            self.side_at(local_spot)
+        } else {
+            None
+        };
+        if !dropped_paths.is_empty() {
+            self.bar.file_drag = None;
+            if let Some(side) = drag_side.filter(|s| *s != self.settings.this_pc) {
+                log::info("ui", format!("files dropped on bar cell {side} ({} item(s))", dropped_paths.len()));
+                self.look(&side, &ctx);
+                if let Some(view) = &self.view {
+                    view.drop_files(dropped_paths, None);
+                }
+            }
+            return;
+        }
+        if has_hovered_files {
+            if let Some(side) = drag_side {
+                if side != self.shown() {
+                    let trigger = match &self.bar.file_drag {
+                        Some((prev, since)) if *prev == side => since.elapsed() >= Duration::from_millis(280),
+                        _ => {
+                            self.bar.file_drag = Some((side.clone(), Instant::now()));
+                            false
+                        }
+                    };
+                    if trigger {
+                        log::info("ui", format!("file drag hover on bar -> switching to {side}"));
+                        self.bar.quiet();
+                        if side == self.settings.this_pc {
+                            self.close_view();
+                        } else {
+                            self.look(&side, &ctx);
+                        }
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                    }
+                } else if self.bar.file_drag.as_ref().map(|(s, _)| s) != Some(&side) {
+                    self.bar.file_drag = Some((side, Instant::now()));
+                }
+            } else {
+                self.bar.file_drag = None;
+            }
+            return;
+        }
+        self.bar.file_drag = None;
         if response.secondary_clicked() {
             self.bar.quiet();
             self.bar.menu = Some(Menu::default());
@@ -280,7 +398,9 @@ impl App {
     fn beside_bar(&self, ctx: &Context, size: egui::Vec2) -> (i32, i32) {
         let (scale, bar) = (unit(ctx), ctx.input(|i| i.viewport().outer_rect.unwrap_or(Rect::ZERO)));
         let area = self.bar_area(ctx);
-        let (bar, size) = (bar * scale, size * scale);
+        // 去掉四周透明边距，让小画面和菜单紧贴悬浮条实体
+        let bar = bar.shrink(PAD) * scale;
+        let size = size * scale;
         let below = bar.max.y + GAP * scale;
         let fits = below + size.y <= (area.y + area.height) as f32;
         let y = if fits { below } else { bar.min.y - GAP * scale - size.y };
@@ -307,11 +427,15 @@ impl App {
         let builder = floating("ShibaFlip-preview").with_inner_size(size).with_position(corner).with_active(false);
         let protected = self.watching > 0;
         let id = ViewportId::from_hash_of(("preview", hint.is_some()));
+        let mut prev_prot = self.bar.preview_protected;
         ctx.show_viewport_immediate(id, builder, |ui, _| {
             let ctx = ui.ctx().clone();
             let shown = self.bar.preview.as_ref().map_or(1.0, |p| appear(&ctx, p.since));
             put_at(&ctx, x, y + ((1.0 - shown) * SLIDE * unit(&ctx)) as i32);
-            ctx.send_viewport_cmd(ViewportCommand::ContentProtected(protected));
+            if prev_prot != Some(protected) {
+                prev_prot = Some(protected);
+                ctx.send_viewport_cmd(ViewportCommand::ContentProtected(protected));
+            }
             let area = ui.max_rect();
             ui.painter().rect_filled(area, 0.0, Color32::BLACK);
             ui.set_opacity(shown);
@@ -352,6 +476,7 @@ impl App {
                 self.look(&side, &ctx);
             }
         });
+        self.bar.preview_protected = prev_prot;
     }
 
     fn menu_window(&mut self, ctx: &Context) {
@@ -361,9 +486,15 @@ impl App {
         let (x, y) = self.beside_bar(ctx, MENU);
         let corner = Pos2::new(x as f32, y as f32) / unit(ctx);
         let builder = floating("ShibaFlip-menu").with_inner_size(MENU).with_position(corner);
+        let protected = self.watching > 0;
+        let mut menu_prot = self.bar.menu_protected;
         let mut close = false;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("menu"), builder, |ui, _| {
             let ctx = ui.ctx().clone();
+            if menu_prot != Some(protected) {
+                menu_prot = Some(protected);
+                ctx.send_viewport_cmd(ViewportCommand::ContentProtected(protected));
+            }
             let since = self.bar.menu.as_mut().map(|m| *m.since.get_or_insert_with(Instant::now));
             let shown = since.map_or(1.0, |since| appear(&ctx, since));
             put_at(&ctx, x, y + ((1.0 - shown) * SLIDE * unit(&ctx)) as i32);
@@ -393,10 +524,12 @@ impl App {
                 close |= self.menu_rows(ui);
             });
         });
+        self.bar.menu_protected = menu_prot;
         if close {
             self.bar.menu = None;
-            if self.view.is_some() {
-                ctx.send_viewport_cmd_to(remote::id(), ViewportCommand::Focus);
+            self.bar.menu_protected = None;
+            if let Some(view) = &self.view {
+                ctx.send_viewport_cmd_to(view.viewport_id(), ViewportCommand::Focus);
             }
         }
     }
@@ -409,6 +542,10 @@ impl App {
         };
         if row(ui, if self.settings.full { t("✔ 全屏") } else { t("全屏") }) {
             self.set_full(!self.settings.full);
+            return true;
+        }
+        if row(ui, if self.settings.audio { t("✔ 声音") } else { t("声音") }) {
+            self.set_audio(!self.settings.audio);
             return true;
         }
         let mut chosen = None;
@@ -427,10 +564,21 @@ impl App {
             self.save();
             return true;
         }
-        if row(ui, t("下一个屏幕")) {
-            if let Some(view) = &self.view {
-                view.next_screen();
+        let screen_label = match &self.view {
+            Some(view) => {
+                let (screen, count) = view.screen_info();
+                if count > 1 {
+                    format!("{} ({}/{})", t("下一个屏幕"), screen + 1, count)
+                } else if desktop::screens().len() > 1 {
+                    t("移到另一个屏幕").to_string()
+                } else {
+                    t("下一个屏幕").to_string()
+                }
             }
+            None => t("下一个屏幕").to_string(),
+        };
+        if row(ui, &screen_label) {
+            self.next_screen(&ctx);
             return true;
         }
         if row(ui, t("主窗口")) {
@@ -458,12 +606,11 @@ impl App {
     }
 }
 
-/// 不抢焦点、不进任务栏；Windows 11 上再加一点圆角。界面库有时会改回去，所以每次都确认。
+/// 不抢焦点、不进任务栏。因为根窗口带透明边距用于中心放大动效，不再让 DWM 画外框圆角阴影。
 #[cfg(windows)]
 fn keep_out_of_the_way(frame: &eframe::Frame) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::*;
     let Ok(handle) = frame.window_handle() else { return };
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
@@ -473,8 +620,6 @@ fn keep_out_of_the_way(frame: &eframe::Frame) {
             (GetWindowLongPtrW(window, GWL_EXSTYLE), (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize);
         if style & wanted != wanted {
             SetWindowLongPtrW(window, GWL_EXSTYLE, style | wanted);
-            let corner = DWMWCP_ROUNDSMALL;
-            let _ = DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corner).cast(), 4);
         }
     }
 }

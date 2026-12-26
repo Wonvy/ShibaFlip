@@ -17,7 +17,7 @@ use shibaflip::monitors::{Monitor, Monitors, SystemMonitors};
 use shibaflip::settings::{Settings, Theme};
 use shibaflip::switcher::{Hands, flip};
 use shibaflip::viewer::Stream;
-use shibaflip::{Event, Notify, Shortcut, code, control, desktop, host, link};
+use shibaflip::{Event, Notify, Shortcut, code, control, desktop, host, link, log};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -100,6 +100,7 @@ struct App {
     draft: Option<setup::Draft>,
     bar: bar::Bar,
     view: Option<remote::View>,
+    previews: window::Previews,
     cards: sort::Sort,
     columns: sort::Sort,
     updates: update::Updates,
@@ -129,6 +130,30 @@ impl App {
         });
         let path = Settings::default_path();
         let settings = Settings::load(&path);
+        log::info(
+            "app",
+            format!(
+                "config loaded: path={} this_pc={} count={} remote={} strong_code={} known={:?} inputs={}",
+                path.display(),
+                settings.this_pc,
+                settings.count,
+                settings.remote,
+                code::is_strong(&settings.lan_code),
+                settings.known,
+                settings.inputs.len()
+            ),
+        );
+        let ifaces: Vec<String> = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|c| match c.addr {
+                if_addrs::IfAddr::V4(ref v4) if !c.is_loopback() => {
+                    Some(format!("{}={} (bcast={:?})", c.name, v4.ip, v4.broadcast))
+                }
+                _ => None,
+            })
+            .collect();
+        log::info("net", format!("ipv4 interfaces: [{}]", ifaces.join(", ")));
         #[cfg(any(windows, target_os = "macos"))]
         keyboard::start_shortcuts(notify.clone());
         let mut app = Self {
@@ -152,6 +177,7 @@ impl App {
             draft: None,
             bar: Default::default(),
             view: None,
+            previews: Default::default(),
             cards: Default::default(),
             columns: Default::default(),
             updates: Default::default(),
@@ -196,11 +222,25 @@ impl App {
         self.host = None; // 先放开端口
         self.places.clear();
         let pair_code = self.settings.lan_code.clone();
+        log::info(
+            "app",
+            format!(
+                "start_lan: this_pc={} remote={} strong_code={} code_set={} known={:?}",
+                self.settings.this_pc,
+                self.settings.remote,
+                code::is_strong(&pair_code),
+                !pair_code.is_empty(),
+                self.settings.known
+            ),
+        );
         if let Some(desktop) = desktop::current().filter(|_| self.settings.remote && code::is_strong(&pair_code)) {
             let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, link::PORT));
             match host::Host::start(&pair_code, desktop, self.notify.clone(), address) {
                 Ok(host) => self.host = Some(host),
-                Err(error) => self.say(tf("远程没有启动：{}", &[&error])),
+                Err(error) => {
+                    log::error("host", format!("failed to start on {address}: {error}"));
+                    self.say(tf("远程没有启动：{}", &[&error]));
+                }
             }
         }
         if !pair_code.is_empty() {
@@ -213,7 +253,10 @@ impl App {
             };
             match Lan::start(&pair_code, info, self.notify.clone()) {
                 Ok(lan) => self.lan = Some(lan),
-                Err(error) => self.say(tf("局域网联动没有启动：{}", &[&error])),
+                Err(error) => {
+                    log::error("lan", format!("failed to start on udp {}: {error}", shibaflip::lan::PORT));
+                    self.say(tf("局域网联动没有启动：{}", &[&error]));
+                }
             }
         }
     }
@@ -243,9 +286,19 @@ impl App {
     /// 点击或快捷键：给它设过显示器接口，或接着盒子，就真的切过去；否则看远程画面。
     fn go(&mut self, side: &str, ctx: &Context) {
         let home = side == self.settings.this_pc;
+        let targets = self.settings.targets(side);
+        log::info(
+            "ui",
+            format!(
+                "go({side}): home={home} ddc_targets={} box={} places={:?}",
+                targets.len(),
+                self.device.is_connected(),
+                self.places.keys().collect::<Vec<_>>()
+            ),
+        );
         if home && self.view.is_some() {
             self.close_view();
-        } else if !self.settings.targets(side).is_empty() || (self.device.is_connected() && self.power.contains_key(side)) {
+        } else if !targets.is_empty() || (self.device.is_connected() && self.power.contains_key(side)) {
             self.close_view();
             self.flip(side, true);
         } else if !home {
@@ -263,11 +316,13 @@ impl App {
         }
         match self.reach(side) {
             Err(reason) => {
+                log::warn("ui", format!("look({side}) unreachable: {reason} (lan_active={}, places={:?})", self.lan.is_some(), self.places));
                 let text = format!("{}: {reason}", self.settings.name(side));
                 self.bar.hint(&text);
                 self.say(text);
             }
             Ok(address) if self.view.as_ref().is_none_or(|v| v.side != side) => {
+                log::info("ui", format!("look({side}) opening remote view at {address}"));
                 let area = self.bar_area(ctx);
                 self.open_view(side, address, area, ctx);
             }
@@ -329,6 +384,7 @@ impl App {
     fn handle(&mut self, event: Event, ctx: &Context) {
         match event {
             Event::Redraw => {}
+            Event::Toast(text) => self.toast(text),
             Event::Flip(side) => self.flip(&side, true),
             Event::LanFlip(side) => self.flip(&side, false),
             Event::Show => self.show_main(ctx),
@@ -341,6 +397,7 @@ impl App {
                 }
             }
             Event::Shortcut(Shortcut::Full) => self.set_full(!self.settings.full),
+            Event::Shortcut(Shortcut::NextScreen) => self.next_screen(ctx),
             Event::Done(text) => {
                 self.busy = false;
                 if !text.is_empty() {
@@ -370,6 +427,14 @@ impl App {
                     self.say(if operating > 0 { t("有电脑正在操作本机") } else { "" });
                 }
                 (self.operating, self.watching) = (operating, watching);
+            }
+            Event::Operating(peer_ip) => {
+                // 对方正在操作本机时，如果本机恰好开着对方的远程窗口，立即关掉避免互相嵌套和键盘钩子打架
+                if self.view.as_ref().is_some_and(|v| v.peer_ip == peer_ip) {
+                    let side = self.view.as_ref().unwrap().side.clone();
+                    log::warn("ui", format!("auto-closing remote view of {side} to prevent mutual nesting with {peer_ip}"));
+                    self.close_view();
+                }
             }
             Event::Monitors(Err(error)) => self.say(tf("读取显示器失败：{}", &[&error])),
             Event::Monitors(Ok(found)) => {
@@ -460,7 +525,7 @@ impl eframe::App for App {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        paper().to_normalized_gamma_f32()
+        [0.0; 4]
     }
 }
 
@@ -498,15 +563,9 @@ fn style(ctx: &Context) {
     }
 }
 
-/// 黑白各一半的方块，和悬浮条一个样子。
+/// 从编译时打包的图标读取窗口图标。
 fn icon() -> egui::IconData {
-    const SIZE: usize = 32;
-    let pixel = |n: usize| {
-        let (x, y) = (n % SIZE, n / SIZE);
-        let edge = |v: usize| !(2..SIZE - 2).contains(&v);
-        if edge(x) || x < SIZE / 2 || edge(y) { [0x1A, 0x1A, 0x1A, 255] } else { [255; 4] }
-    };
-    egui::IconData { rgba: (0..SIZE * SIZE).flat_map(pixel).collect(), width: SIZE as u32, height: SIZE as u32 }
+    eframe::icon_data::from_png_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/icon.png"))).expect("invalid icon")
 }
 
 /// 没有边框、一直在最前的小窗口。

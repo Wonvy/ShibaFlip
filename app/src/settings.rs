@@ -51,6 +51,8 @@ pub struct Settings {
     pub remote: bool,
     pub height: u32,
     pub full: bool,
+    /// 观看远程时同步播放对方的声音。
+    pub audio: bool,
     /// 本机上电脑和显示器排列的顺序。没有列出的排在后面。
     pub order: Vec<String>,
     pub monitor_order: Vec<String>,
@@ -94,6 +96,7 @@ impl Default for Settings {
             remote: false,
             height: 0,
             full: true,
+            audio: true,
             order: vec![],
             monitor_order: vec![],
             theme: Theme::Auto,
@@ -144,6 +147,7 @@ impl Settings {
         found.place = clean_place(&value["place"]);
         found.remote = value["remote"].as_bool() == Some(true);
         found.full = value["view"]["full"].as_bool() != Some(false);
+        found.audio = value["view"]["audio"].as_bool() != Some(false);
         let words = |v: &Value| v.as_array().into_iter().flatten().filter_map(|s| Some(s.as_str()?.to_string())).collect();
         (found.order, found.monitor_order) = (words(&value["order"]), words(&value["monitor_order"]));
         found.theme = match value["theme"].as_str() {
@@ -170,7 +174,7 @@ impl Settings {
             "this_pc": self.this_pc, "count": self.count, "names": self.names, "lan_code": self.lan_code,
             "inputs": self.inputs, "place": self.place, "remote": self.remote,
             "toolbar": {"show": self.bar_shown, "x": self.bar_at.map(|p| p.0), "y": self.bar_at.map(|p| p.1)},
-            "view": {"height": self.height, "full": self.full},
+            "view": {"height": self.height, "full": self.full, "audio": self.audio},
             "known": self.known, "guided": self.guided, "order": self.order, "monitor_order": self.monitor_order, "language": self.language,
             "theme": match self.theme { Theme::Auto => "auto", Theme::Light => "light", Theme::Dark => "dark" },
             "update": {"auto": self.auto_update, "skip": self.skip},

@@ -1,0 +1,210 @@
+<div align="center">
+
+<img src="ShibaFlip.png" width="128" alt="ShibaFlip 图标">
+
+# ShibaFlip
+
+**在多台电脑之间一键切换屏幕、键盘和鼠标。**<br>
+免费、开源、局域网端到端加密 —— **没有硬件也能单独使用。**
+
+[![Build](https://github.com/Wonvy/ShibaFlip/actions/workflows/build.yml/badge.svg)](https://github.com/Wonvy/ShibaFlip/actions/workflows/build.yml)
+[![Latest Release](https://img.shields.io/github/v/release/Wonvy/ShibaFlip?color=1a1a1a)](https://github.com/Wonvy/ShibaFlip/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/Wonvy/ShibaFlip?color=2563eb)](LICENSE)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-64748b)
+
+[English](README.md) · **简体中文** · [User Guide (EN)](GUIDE.md) · [新手指南 (中文)](新手指南.md)
+
+</div>
+
+> [!NOTE]
+> **版本说明（v0.5.0）：** 请在所有配对电脑上安装**同一版本**。Windows 端已完成局域网双机互联、声音同步、双向剪贴板与文件共享实测验证；macOS、DDC/CI 切屏与 V0.2 硬件设计仍在持续完善中。
+
+---
+
+## 软件截图
+
+<div align="center">
+
+| 主切换窗口 | 局域网自动发现与 6 位数字配对 |
+| :---: | :---: |
+| <img src="docs/images/main-window.png" alt="ShibaFlip 主窗口" width="100%"> | <img src="docs/images/pairing-guide.png" alt="ShibaFlip 六位数字配对引导" width="100%"> |
+| *带实时屏幕预览的电脑卡片（支持拖拽排序），一键切换目标电脑并实时显示在线状态。* | *两台电脑打开软件后自动发现，点一下设备输入对方屏幕上的 6 位数字即可完成配对，无需手抄长配对码。* |
+
+<br>
+
+| 分组卡片式设置页 | 悬浮条、悬停预览与快捷菜单 |
+| :---: | :---: |
+| <img src="docs/images/settings-window.png" alt="ShibaFlip 设置窗口" width="100%"> | <img src="docs/images/floating-bar.png" alt="ShibaFlip 悬浮条、悬停预览与快捷菜单" width="100%"> |
+| *三大分组卡片整齐排布：多显示器 DDC/CI 输入源、配对码与远程开关、外观主题、语言、日志与在线更新。* | *字母悬停中心放大、8 FPS 实时预览与跨屏拖拽传文件（左）；右键一键切换全屏、声音、分辨率上限与多屏（右），底部红线提示正在被操作。* |
+
+</div>
+
+---
+
+## 核心功能
+
+- **极简 6 位数字局域网配对（SPAKE2）**
+  - 两台电脑同时打开软件，进入新手引导（或点击主窗口 **连接电脑**），软件会自动发现同一局域网下的其他设备。
+  - 点击列表中的目标电脑，输入对方屏幕上的 **6 位数字** 即可自动完成连接：底层通过 **SPAKE2** 协议安全验证并自动交换高强度长配对码、自动分配不冲突的电脑代号并同步名称。
+  - 若局域网限制广播，也支持手动输入 IP 地址配对；设置页同时支持一键复制/粘贴长配对码。
+- **端到端加密的局域网远程桌面**
+  - 纯局域网点对点直连，**无需云服务器、无需账号登录**。
+  - 使用 **Noise 协议**（`Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s`）全程加密，每次连接生成临时 Curve25519 密钥保障前向保密。
+  - 高性能原生截屏（Windows 使用 **DXGI 桌面复制** 并自动回退 GDI；macOS 13+ 使用 **ScreenCaptureKit**），配合 64 px 增量条带差异检测、多核 SIMD JPEG 压缩与静止高清补帧，最高 **60 FPS**，可选分辨率上限（`自动` / `2160` / `1440` / `1080` / `720`）。
+  - 聚焦时完整接管键盘（包含 `Alt+Tab`、`Win` / `Command` 等系统按键），内置**防无限嵌套保护**（`WDA_EXCLUDEFROMCAPTURE` 截屏排除 + 双向互连自动断开），支持 `Ctrl+Alt+←/→` 秒切多屏。
+- **实时声音同步、双向剪贴板与跨屏拖拽传文件（Windows）**
+  - 基于 **Windows WASAPI 环回采集**实时同步对方系统声音（48 kHz 立体声 PCM，自动静音抑制，右键悬浮条可一键开关声音）。
+  - 双向共享**文本、图片截图与文件/文件夹**（单次最高 256 MB，走低优先级加密队列不阻塞键鼠与 60 FPS 画面，在一台电脑 `Ctrl+C` 到另一台直接 `Ctrl+V`）。
+  - **跨屏拖拽文件**：拖着文件悬停到悬浮条目标电脑字母上会自动切换至对方画面，拖动期间对方光标实时跟随，移到目标文件夹、桌面或聊天窗松手即自动传输并粘贴。
+- **无损 DDC/CI 显示器接口切换**
+  - 直接通过显示器内置 DDC/CI 控制通道切换 DisplayPort / HDMI / USB-C 输入源，视频线直连显示器，**4K、高刷、HDR、VRR 画质零损耗**。
+  - 支持多显示器同步切换，电脑卡片与显示器列均可按实际桌面摆放顺序自由拖拽排序。
+- **超小多机同步悬浮条**
+  - 始终置顶且不抢焦点的迷你悬浮条（`A | B | C ...`），被远程观看时自动启用 `ContentProtected` 隐藏自身不入镜。
+  - 拖动后自动通过局域网同步相对位置，不同分辨率和缩放比例的屏幕也能保持对齐。
+- **原生跨平台与完整桌面体验**
+  - 原生 Rust 编写，提供 **Windows 单文件版** 与 **macOS 通用版**（同时支持 Apple 芯片与 Intel 芯片，macOS 13+）。
+  - 内置 **中文 / English** 双语（支持导出 JSON 翻译后导入自定义语言包）、**浅色 / 深色 / 跟随系统** 外观、平滑动效与 **应用内在线更新**。
+- **可选的开源硬件切换盒与无线遥控器**
+  - **无需硬件即可单独使用软件**。如需物理 USB 键鼠随显示器一起切换，可制作基于 **树莓派 Pico W** 的模块化切换盒（单块接 3 台，磁吸拼接两块最多接 6 台 `A`–`F`）以及基于 **Seeed XIAO ESP32-C3** 的 6 键磁吸蓝牙遥控器。
+
+---
+
+## 平台支持
+
+| 功能 | Windows（Rust 新版） | macOS（Rust 新版，13+） | Linux（旧版 Python） |
+| :--- | :---: | :---: | :---: |
+| 查看并操作其他电脑 | ✓ | ✓ | 未实测 |
+| 被其他电脑查看和操作 | ✓ | ✓ *（需授权录屏与辅助功能）* | 不支持 |
+| 切换显示器接口（DDC/CI） | 未实测 | 未实测 *（Apple 芯片需 `m1ddc`）* | 未实测 *（需 `ddcutil`）* |
+| 6 位数字配对、深浅色与在线更新 | ✓ | ✓ | — |
+| 联动可选硬件盒子 | 未实测 | 未实测 | 未实测 |
+
+---
+
+## 快速开始
+
+### 1. 下载与安装
+
+前往 [**GitHub Releases**](https://github.com/Wonvy/ShibaFlip/releases/latest) 下载最新版，并在**每台电脑上安装同一版本**：
+
+- **Windows**：直接下载 [**`shibaflip.exe`**](https://github.com/Wonvy/ShibaFlip/releases/latest/download/shibaflip.exe) 双击运行即可，无需安装运行库（已静态链接 C 运行库）。因无数字签名可能提示“未知发布者”；防火墙弹窗时请勾选允许**专用网络**。
+- **macOS（macOS 13+，Apple 芯片 / Intel 通用）**：直接下载 [**`ShibaFlip-mac.zip`**](https://github.com/Wonvy/ShibaFlip/releases/latest/download/ShibaFlip-mac.zip)，解压后将 **ShibaFlip** 拖入**应用程序**文件夹。
+  - 首次打开若被系统拦截：前往 **系统设置 → 隐私与安全性**，点击 **仍要打开**。
+  - 询问能否查找本地网络设备时请选择**允许**，否则无法自动发现其他电脑。
+  - 如需被其他电脑远程操作，请在隐私设置中打开**屏幕录制**和**辅助功能**权限后重新打开软件。
+- **Linux（旧版 Python）**：保留供 Linux 使用，不再新增功能且不能与 Rust 版互通。需要 **Python 3.13+**：
+  ```bash
+  python3 -m pip install pillow
+  python3 software/shibaflip.pyw
+  ```
+
+### 2. 三十秒连接两台电脑
+
+1. 在两台电脑上都打开 **ShibaFlip**，跟随新手引导进入第二步（或点击主窗口的 **连接电脑**）。
+2. 两台电脑会自动发现彼此，在任意一台上点击列表中找到的另一台电脑。
+3. 输入对方屏幕上显示的 **6 位数字**，即刻完成配对并自动同步名称与密钥！
+
+> [!WARNING]
+> **请只与自己的电脑配对。** 配对后的电脑在开启远程开关的情况下可以互相查看和操作，你可以随时在**设置**中关闭被远程权限。
+
+---
+
+## 快捷键与命令行
+
+| 快捷键 / 命令 | 说明 |
+| :--- | :--- |
+| `Ctrl + Alt + 1` … `9` | 切换到电脑 `A` … `I`（macOS 为 `Control + Option + 1` … `9`） |
+| `Ctrl + Alt + 0` | 显示或隐藏悬浮条（macOS 为 `Control + Option + 0`） |
+| `Ctrl + Alt + Enter` | 查看远程画面时切换全屏 / 窗口模式 |
+| `Ctrl + Alt + ←` / `→` | 切换对方多屏画面（若对方为单屏而本机多屏，则将远程窗口移到本机另一块屏幕） |
+| `shibaflip --switch B` | 通过命令行直接切换到电脑 `B`（适合脚本或系统自定义快捷键） |
+
+---
+
+## 安全与隐私设计
+
+- **纯局域网、无云端**：设备发现、配对与远程流均在本地局域网直连完成（UDP `47653` 负责发现与联动，TCP `47655` 负责加密远程流，配对期间使用 `47656`），无任何外部服务器。
+- **SPAKE2 防窃听配对**：6 位数字通过 **SPAKE2（Ed25519）** 协议核对，监听网络也无法离线爆破数字，且连续输错 10 次即自动锁定。
+- **广播签名防重放**：局域网 UDP 广播均经 **HMAC-SHA256** 签名，结合一次性 Nonce 与 ±2 分钟时间窗口防重放。
+- **前向保密远程加密**：所有画面与键鼠操作均采用 **Noise `NNpsk0`（X25519 + ChaCha20-Poly1305 + BLAKE2s）** 端到端加密。
+- **实时操作提醒**：只要有配对设备正在操作本机，悬浮条底部就会持续亮起红色提示线。
+
+> **当前限制：** 暂无法看到或操作锁屏界面与管理员 UAC 弹窗；声音同步与文件剪贴板共享目前已在 Windows 版实现。
+
+---
+
+## 可选开源硬件（V0.2 设计稿）
+
+仓库同时提供完整的开源硬件设计文件，可供 DIY 制作物理 USB 键鼠切换盒与无线遥控器：
+
+- **模块化切换盒（`hardware/` & `firmware/`）**：基于 **树莓派 Pico W** 的四层 KiCad 电路板。单块接 3 台电脑（USB-C）并共享 2 个 USB-A 键鼠口；两块相同模块磁吸拼接后最多可接 6 台（`A`–`F`）。
+- **6 键无线遥控器（`firmware/remote/`）**：基于 **Seeed XIAO ESP32-C3**，低功耗蓝牙直连并支持深睡唤醒，可磁吸在键盘前沿。
+- **3D 打印外壳（`case/`）**：提供现成 STL 文件与网页交互式 3D 预览 [`case/output/外壳预览.html`](case/output/外壳预览.html)。
+
+<div align="center">
+
+| 模块电路板 — 正面 | 模块电路板 — 背面 |
+| :---: | :---: |
+| <img src="hardware/output/模块-电路板-正面.png" alt="ShibaFlip 模块电路板正面" width="100%"> | <img src="hardware/output/模块-电路板-背面.png" alt="ShibaFlip 模块电路板背面" width="100%"> |
+
+</div>
+
+详细的打样叠层（`JLC04161H-7628`）、BOM 物料清单、SMT 贴片方向检查、磁铁极性与打印参数，请参阅 [新手指南](新手指南.md)。
+
+---
+
+## 从源码编译与测试
+
+### 编译 Rust 版（Windows / macOS）
+
+需要 **Rust 1.96 或更新版本**（推荐使用最新 stable）：
+
+```powershell
+# Windows (PowerShell)
+cd app
+$env:RUSTFLAGS = "-C target-feature=+crt-static"   # 静态链接运行库，与官方发布版一致
+cargo build --release --locked
+# 产物位置：app/target/release/shibaflip.exe
+```
+
+```bash
+# macOS（构建 Apple Silicon + Intel 通用版 ShibaFlip-mac.zip）
+bash app/mac/bundle.sh
+```
+
+`app/build.rs` 会自动将根目录的 [`ShibaFlip.ico`](ShibaFlip.ico) 编入 Windows 可执行文件与窗口图标；macOS 打包使用 [`app/mac/icon.icns`](app/mac/icon.icns)。
+
+### 运行测试与单机体验
+
+```powershell
+# 运行 Rust 测试
+cd app
+cargo test --release --locked
+
+# 在单台电脑上模拟“电脑 B”体验局域网远程画面
+cargo run --release --example pretend <你的配对码>
+
+# 运行旧版 Python 软件与固件测试（仓库根目录）
+python -m unittest discover tests
+```
+
+---
+
+## 目录结构
+
+| 目录 | 内容说明 |
+| :--- | :--- |
+| [`app/`](app/) | 新版原生客户端（Rust，Windows & macOS），含配对引导、在线更新、多语言与 Mac 打包脚本 |
+| [`software/`](software/) | 旧版 Python 跨平台客户端（保留给 Linux） |
+| [`firmware/`](firmware/) | 树莓派 Pico W 切换盒与 XIAO ESP32-C3 遥控器固件（MicroPython） |
+| [`hardware/`](hardware/) | KiCad 原理图、四层 PCB、Gerber 打样文件、BOM 与贴片坐标 |
+| [`case/`](case/) | 3D 打印外壳脚本、STL 模型与交互式 WebGL 预览 |
+| [`tests/`](tests/) | 旧版 Python 软件与固件单元测试 |
+| [`docs/images/`](docs/images/) | 文档使用的软件截图资源 |
+
+---
+
+## 许可证
+
+本项目基于 [MIT 许可证](LICENSE) 开源。

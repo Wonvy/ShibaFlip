@@ -1,4 +1,6 @@
 //! ShibaFlip：在局域网里快速切换和操作多台电脑。
+pub mod audio;
+pub mod clipboard;
 pub mod code;
 pub mod control;
 pub mod desktop;
@@ -9,6 +11,7 @@ pub mod keyboard;
 pub mod lan;
 pub mod lang;
 pub mod link;
+pub mod log;
 pub mod monitors;
 pub mod pair;
 pub mod picture;
@@ -32,6 +35,8 @@ pub enum Event {
     Place([f64; 3]),
     /// 正在操作本机的人数、所有在看的人数。
     Viewers(usize, usize),
+    /// 有配对电脑开始远程操作本机（带对方 IP，用于自动断开反向远程窗口，防止无限嵌套）。
+    Operating(std::net::IpAddr),
     Shortcut(Shortcut),
     Flip(String),
     Show,
@@ -52,6 +57,8 @@ pub enum Event {
     Language(Result<String, String>),
     /// 画面有更新，重画即可。
     Redraw,
+    /// 远程窗口或悬浮条上的短暂提示（如文件同步进度）。
+    Toast(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +66,8 @@ pub enum Shortcut {
     /// 0 显示或隐藏悬浮条，1 到 9 切换电脑。
     Number(u8),
     Full,
+    /// Ctrl+Alt+← / → 切换对方屏幕（或把单屏远程窗口移到本机另一块屏幕）。
+    NextScreen,
 }
 
 /// 可以从任何线程发事件，并顺便唤醒界面。

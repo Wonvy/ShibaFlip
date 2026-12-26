@@ -5,9 +5,9 @@ on:
   push:
     branches: [main, "try/**"]
     tags: ["v*"]
-    paths: ["app/**", ".github/workflows/build.yml"]
+    paths: ["app/**", "ShibaFlip.ico", ".github/workflows/build.yml"]
   pull_request:
-    paths: ["app/**", ".github/workflows/build.yml"]
+    paths: ["app/**", "ShibaFlip.ico", ".github/workflows/build.yml"]
   workflow_dispatch:
 
 permissions:
@@ -72,6 +72,6 @@ jobs:
       - run: |
           for file in shibaflip.exe ShibaFlip-mac.zip; do sha256sum "$file" > "$file.sha256"; done
           gh release create "$GITHUB_REF_NAME" shibaflip.exe ShibaFlip-mac.zip *.sha256 \
-            --verify-tag --prerelease --title "ShibaFlip $GITHUB_REF_NAME" --notes-file app/RELEASE.md
+            --verify-tag --latest --title "ShibaFlip $GITHUB_REF_NAME" --notes-file app/RELEASE.md
         env:
           GH_TOKEN: ${{ github.token }}

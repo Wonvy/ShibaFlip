@@ -1,18 +1,17 @@
-//! 设置窗口：每行一台电脑，每列一台显示器。
+//! 设置窗口：分组卡片式布局（电脑与显示器、局域网与远程、偏好设置），整齐直观。
 use super::*;
-use eframe::egui::ViewportCommand;
-use eframe::egui::{Rect, Sense};
+use eframe::egui::{Rect, RichText, Sense, ViewportCommand};
 use shibaflip::monitors::{COMMON, input_name};
 use shibaflip::settings::{arrange, side_id};
 use shibaflip::update::VERSION;
 use std::collections::BTreeSet;
 
 const KEEP: &str = "不切换";
-const HEAD: f32 = 26.0;
-const ROW: f32 = 36.0;
+const HEAD: f32 = 24.0;
+const ROW: f32 = 34.0;
 /// 本机和名称两列的宽度。
-const FIXED: f32 = 192.0;
-const COLUMN: f32 = 172.0;
+const FIXED: f32 = 196.0;
+const COLUMN: f32 = 168.0;
 
 fn id() -> ViewportId {
     ViewportId::from_hash_of("setup")
@@ -63,6 +62,33 @@ impl Draft {
     }
 }
 
+/// 统一的分组卡片容器：卡片内部控件采用浅底色，和卡片底色拉开清晰层次。
+fn section_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    ui.label(RichText::new(title).size(12.0).color(muted()));
+    ui.add_space(2.0);
+    egui::Frame::new()
+        .fill(soft())
+        .stroke((1.0, shade(0xE6, 0x35)))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let ctrl_bg = shade(0xFF, 0x20);
+            let ctrl_hover = shade(0xF0, 0x32);
+            let ctrl_active = shade(0xE4, 0x3E);
+            ui.style_mut().visuals.extreme_bg_color = ctrl_bg;
+            ui.style_mut().visuals.widgets.inactive.bg_fill = ctrl_bg;
+            ui.style_mut().visuals.widgets.inactive.weak_bg_fill = ctrl_bg;
+            ui.style_mut().visuals.widgets.hovered.bg_fill = ctrl_hover;
+            ui.style_mut().visuals.widgets.hovered.weak_bg_fill = ctrl_hover;
+            ui.style_mut().visuals.widgets.active.bg_fill = ctrl_active;
+            ui.style_mut().visuals.widgets.active.weak_bg_fill = ctrl_active;
+            ui.style_mut().visuals.widgets.open.bg_fill = ctrl_hover;
+            ui.style_mut().visuals.widgets.open.weak_bg_fill = ctrl_hover;
+            body(ui);
+        });
+}
+
 impl App {
     pub fn open_setup(&mut self, ctx: &Context) {
         if self.draft.is_none() {
@@ -77,15 +103,21 @@ impl App {
         let Some(mut draft) = self.draft.take() else { return };
         let usable: Vec<Monitor> = self.scanned.iter().filter(|m| m.current.is_some()).cloned().collect();
         let usable = arrange(usable, &self.settings.monitor_order, |m| &m.key);
-        let table = draft.values.count.min(9) as f32 * ROW + HEAD;
-        let size = vec2((FIXED + usable.len() as f32 * COLUMN + 48.0).clamp(520.0, 1100.0), 372.0 + table);
-        let builder =
-            egui::ViewportBuilder::default().with_icon(ICON.clone()).with_title(t("设置")).with_inner_size(size).with_maximize_button(false);
+        let table = draft.values.count.min(6) as f32 * ROW + HEAD;
+        let width = (FIXED + usable.len() as f32 * COLUMN + 72.0).clamp(580.0, 1080.0);
+        let height = (388.0 + table).clamp(470.0, 720.0);
+        let builder = egui::ViewportBuilder::default()
+            .with_icon(ICON.clone())
+            .with_title(t("设置"))
+            .with_inner_size(vec2(width, height))
+            .with_maximize_button(false);
         let mut keep = true;
+        let mut open_guide = false;
         ctx.show_viewport_immediate(id(), builder, |ui, _| {
             ui.painter().rect_filled(ui.max_rect(), 0.0, paper());
-            egui::Frame::new().inner_margin(24).show(ui, |ui| {
-                keep = self.setup_ui(ui, &mut draft, &usable, table);
+            egui::Frame::new().inner_margin(20).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                keep = self.setup_ui(ui, &mut draft, &usable, table, &mut open_guide);
             });
             keep &= !ui.input(|i| i.viewport().close_requested());
         });
@@ -94,50 +126,93 @@ impl App {
         } else {
             ctx.request_repaint();
         }
+        if open_guide {
+            self.open_guide(ctx);
+        }
     }
 
-    fn setup_ui(&mut self, ui: &mut Ui, draft: &mut Draft, usable: &[Monitor], table: f32) -> bool {
-        let grey = |text: &str| egui::RichText::new(text).color(muted());
-        self.table(ui, draft, usable, table);
-        ui.horizontal(|ui| {
-            if ui.button("＋").clicked() && draft.values.count < 1000 {
-                draft.values.count += 1;
-            }
-            if ui.add_enabled(draft.values.count > 2, egui::Button::new("－")).clicked() {
-                draft.shrink();
-            }
-            if ui.button(t("刷新显示器")).clicked() {
-                self.scan();
-            }
+    fn setup_ui(
+        &mut self,
+        ui: &mut Ui,
+        draft: &mut Draft,
+        usable: &[Monitor],
+        table: f32,
+        open_guide: &mut bool,
+    ) -> bool {
+        let grey = |text: &str| RichText::new(text).color(muted());
+
+        // 1. 电脑与显示器卡片
+        section_card(ui, t("电脑与显示器"), |ui| {
+            self.table(ui, draft, usable, table);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("＋").min_size(vec2(30.0, 26.0))).clicked() && draft.values.count < 1000 {
+                    draft.values.count += 1;
+                }
+                if ui.add_enabled(draft.values.count > 2, egui::Button::new("－").min_size(vec2(30.0, 26.0))).clicked() {
+                    draft.shrink();
+                }
+                let hidden = self.scanned.len() - usable.len();
+                let mon_note = if usable.is_empty() && cfg!(target_os = "macos") {
+                    Some(t("要切换显示器接口，请先安装 m1ddc").to_string())
+                } else if usable.is_empty() {
+                    Some(t("没有可切换接口的显示器（可以打开它菜单里的 DDC/CI）").to_string())
+                } else if hidden > 0 {
+                    Some(tf("另有 {} 台显示器没有打开 DDC/CI", &[&hidden]))
+                } else {
+                    None
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(t("刷新显示器")).min_size(vec2(0.0, 26.0))).clicked() {
+                        self.scan();
+                    }
+                    if let Some(note) = mon_note {
+                        ui.add(egui::Label::new(grey(&note).size(11.5)).truncate());
+                    }
+                });
+            });
         });
-        let hidden = self.scanned.len() - usable.len();
-        if usable.is_empty() && cfg!(target_os = "macos") {
-            ui.label(grey(t("要切换显示器接口，请先安装 m1ddc")));
-        } else if usable.is_empty() {
-            ui.label(grey(t("没有可切换接口的显示器（可以打开它菜单里的 DDC/CI）")));
-        } else if hidden > 0 {
-            ui.label(grey(&tf("另有 {} 台显示器没有打开 DDC/CI", &[&hidden])));
-        }
+
+        ui.add_space(6.0);
+
+        // 2. 局域网与远程卡片
+        section_card(ui, t("局域网与远程"), |ui| {
+            ui.horizontal(|ui| {
+                ui.add_sized([54.0, 24.0], egui::Label::new(t("配对码")));
+                let input_w = (ui.available_width() - 148.0).max(180.0);
+                ui.add_sized([input_w, 26.0], egui::TextEdit::singleline(&mut draft.values.lan_code));
+                if ui.add_enabled(!draft.values.lan_code.is_empty(), egui::Button::new(t("复制")).min_size(vec2(64.0, 26.0))).clicked() {
+                    ui.copy_text(draft.values.lan_code.clone());
+                    draft.hint = t("配对码已复制").into();
+                }
+                if ui.add(egui::Button::new(t("生成")).min_size(vec2(64.0, 26.0))).clicked() {
+                    draft.values.lan_code = code::generate();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut draft.values.remote, t("允许配对的电脑看到并操作本机"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(t("新手引导")).min_size(vec2(0.0, 26.0))).clicked() {
+                        *open_guide = true;
+                    }
+                });
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // 3. 偏好设置（外观、语言、更新与日志）
+        section_card(ui, t("偏好设置"), |ui| {
+            self.look_rows(ui);
+        });
+
+        // 底部保存栏
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(t("配对码"));
-            ui.add(egui::TextEdit::singleline(&mut draft.values.lan_code).desired_width(230.0));
-            if ui.add_enabled(!draft.values.lan_code.is_empty(), egui::Button::new(t("复制"))).clicked() {
-                ui.copy_text(draft.values.lan_code.clone());
-                draft.hint = t("配对码已复制").into();
-            }
-            if ui.button(t("生成")).clicked() {
-                draft.values.lan_code = code::generate();
-            }
-        });
-        ui.checkbox(&mut draft.values.remote, t("允许配对的电脑看到并操作本机"));
-        ui.separator();
-        self.look_rows(ui);
         let mut keep = true;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let text = egui::RichText::new(t("保存")).color(paper());
-                if ui.add(egui::Button::new(text).fill(ink())).clicked() {
+                let text = RichText::new(t("保存")).color(paper());
+                if ui.add(egui::Button::new(text).fill(ink()).min_size(vec2(86.0, 30.0))).clicked() {
                     draft.values.lan_code = code::tidy(&draft.values.lan_code);
                     match draft.problem() {
                         Some(problem) => draft.hint = problem.into(),
@@ -148,7 +223,7 @@ impl App {
                     }
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(grey(&draft.hint)).truncate());
+                    ui.add(egui::Label::new(grey(&draft.hint).size(12.0)).truncate());
                 });
             });
         });
@@ -170,15 +245,17 @@ impl App {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(place).layout(layout), |ui| add(ui));
             };
             let title = |ui: &mut Ui, place: Rect, text: &str| {
-                put(ui, place, &mut |ui| drop(ui.add(egui::Label::new(egui::RichText::new(text).color(muted())).selectable(false).truncate())));
+                put(ui, place, &mut |ui| drop(ui.add(egui::Label::new(RichText::new(text).size(12.0).color(muted())).selectable(false).truncate())));
             };
             title(ui, cell(0.0, 0, 52.0), t("本机"));
-            title(ui, cell(56.0, 0, 130.0), t("名称"));
+            title(ui, cell(56.0, 0, 134.0), t("名称"));
             for (n, side) in sides.iter().enumerate() {
                 put(ui, cell(0.0, n + 1, 52.0), &mut |ui| drop(ui.radio_value(&mut draft.values.this_pc, side.clone(), side)));
                 let name = draft.values.names.entry(side.clone()).or_default();
                 let hint = tf("电脑 {}", &[side]);
-                put(ui, cell(56.0, n + 1, 130.0), &mut |ui| drop(ui.add(egui::TextEdit::singleline(name).hint_text(&hint).desired_width(122.0))));
+                put(ui, cell(56.0, n + 1, 134.0), &mut |ui| {
+                    drop(ui.add_sized([128.0, 24.0], egui::TextEdit::singleline(name).hint_text(&hint)));
+                });
             }
             let mut order: Vec<String> = usable.iter().map(|m| m.key.clone()).collect();
             let slot = |n: usize| vec2(FIXED + n as f32 * COLUMN, 0.0);
@@ -186,7 +263,7 @@ impl App {
                 let Some(monitor) = usable.iter().find(|m| m.key == key) else { continue };
                 let n = order.iter().position(|k| *k == key).unwrap_or(0);
                 let mut at = self.columns.step(ui.ctx(), &key, slot(n));
-                at.y = 0.0; // 只左右移动
+                at.y = 0.0;
                 let held = self.columns.holds(&key);
                 let whole = Rect::from_min_size(start + at, vec2(COLUMN - 6.0, HEAD + sides.len() as f32 * ROW));
                 if held {
@@ -196,12 +273,11 @@ impl App {
                 let head = cell(at.x, 0, COLUMN - 6.0);
                 let grip = ui.interact(head, ui.scope_id().with(("column", &key)), Sense::drag());
                 let grip = grip.on_hover_cursor(egui::CursorIcon::Grab);
-                title(ui, head.translate(vec2(8.0, 0.0)).with_max_x(head.max.x - 4.0), &tf("{} 接口", &[&monitor.name]));
+                title(ui, head.translate(vec2(6.0, 0.0)).with_max_x(head.max.x - 4.0), &tf("{} 接口", &[&monitor.name]));
                 for (n, side) in sides.iter().enumerate() {
-                    put(ui, cell(at.x + 4.0, n + 1, COLUMN - 14.0), &mut |ui| choose_input(ui, draft, monitor, side));
+                    put(ui, cell(at.x + 2.0, n + 1, COLUMN - 10.0), &mut |ui| choose_input(ui, draft, monitor, side));
                 }
                 if self.columns.drag(&grip, &key, at, slot, &mut order) || held {
-                    // 没插着的显示器也留在名单里，插回来时顺序不变
                     let missing: Vec<_> = self.settings.monitor_order.iter().filter(|k| !order.contains(k)).cloned().collect();
                     self.settings.monitor_order = order.iter().cloned().chain(missing).collect();
                     if !self.columns.holds(&key) {
@@ -212,14 +288,14 @@ impl App {
         });
     }
 
-    /// 外观、语言和更新。这几项选了马上生效，不用按保存。
+    /// 外观、语言、更新与日志。选了马上生效，不用按保存。
     fn look_rows(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(t("外观"));
+            ui.add_sized([38.0, 24.0], egui::Label::new(t("外观")));
             let themes = [(Theme::Auto, t("跟随系统")), (Theme::Light, t("浅色")), (Theme::Dark, t("深色"))];
             let mut theme = self.settings.theme;
             let now = themes.iter().find(|(value, _)| *value == theme).map_or("", |v| v.1);
-            egui::ComboBox::from_id_salt("theme").selected_text(now).width(100.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("theme").selected_text(now).width(98.0).show_ui(ui, |ui| {
                 for (value, text) in themes {
                     ui.selectable_value(&mut theme, value, text);
                 }
@@ -229,12 +305,12 @@ impl App {
                 self.show_theme(ui.ctx());
                 self.save();
             }
-            ui.add_space(8.0);
-            ui.label(t("语言"));
+            ui.add_space(12.0);
+            ui.add_sized([38.0, 24.0], egui::Label::new(t("语言")));
             let mut choice = self.settings.language.clone();
             let built_in = [("", t("跟随系统")), ("zh", "中文"), ("en", "English")];
             let now = built_in.iter().find(|(value, _)| *value == choice).map_or(choice.clone(), |v| v.1.to_string());
-            egui::ComboBox::from_id_salt("language").selected_text(now).width(100.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("language").selected_text(now).width(98.0).show_ui(ui, |ui| {
                 for (value, text) in built_in {
                     ui.selectable_value(&mut choice, value.to_string(), text);
                 }
@@ -245,24 +321,29 @@ impl App {
             if choice != self.settings.language {
                 self.set_language(choice);
             }
-            if ui.button(t("导出")).clicked() {
-                self.export_language();
-            }
-            if ui.button(t("导入")).clicked() {
-                self.import_language();
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(t("导入")).min_size(vec2(56.0, 26.0))).clicked() {
+                    self.import_language();
+                }
+                if ui.add(egui::Button::new(t("导出")).min_size(vec2(56.0, 26.0))).clicked() {
+                    self.export_language();
+                }
+            });
         });
         ui.horizontal(|ui| {
-            ui.label(tf("版本 {}", &[&VERSION]));
-            if ui.button(t("检查更新")).clicked() {
-                self.check_update(true);
-            }
-            if ui.button(t("新手引导")).clicked() {
-                self.open_guide(&ui.ctx().clone());
-            }
             if ui.checkbox(&mut self.settings.auto_update, t("自动检查更新")).changed() {
                 self.save();
             }
+            ui.add_space(6.0);
+            if ui.add(egui::Button::new(t("检查更新")).min_size(vec2(0.0, 26.0))).clicked() {
+                self.check_update(true);
+            }
+            if ui.add(egui::Button::new(t("日志")).min_size(vec2(56.0, 26.0))).clicked() {
+                log::open();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(tf("版本 {}", &[&VERSION])).size(12.0).color(muted()));
+            });
         });
     }
 
@@ -291,7 +372,18 @@ impl App {
         // 只取设置窗口里有的几项，其余的可能已经在别处改过
         let (new, old) = (draft.values.clone(), self.settings.clone());
         self.settings.names = new.names.into_iter().map(|(s, n)| (s, n.trim().to_string())).filter(|(_, n)| !n.is_empty()).collect();
-        (self.settings.this_pc, self.settings.count, self.settings.inputs) = (new.this_pc, new.count, new.inputs);
+        // 如果某台显示器原本没配过切屏，而且用户只留了 Draft::fill 自动填的本机一项（没给别的电脑选接口），不保存它，
+        // 避免只是打开设置保存了一下就意外触发 DDC/CI 切屏而阻断局域网远程
+        let inputs = new
+            .inputs
+            .into_iter()
+            .filter(|(key, sides)| {
+                old.inputs.contains_key(key)
+                    || sides.len() > 1
+                    || sides.keys().any(|side| side != &new.this_pc)
+            })
+            .collect();
+        (self.settings.this_pc, self.settings.count, self.settings.inputs) = (new.this_pc, new.count, inputs);
         (self.settings.lan_code, self.settings.remote) = (new.lan_code, new.remote);
         self.say(t("设置已保存"));
         self.save();
@@ -309,7 +401,7 @@ fn choose_input(ui: &mut Ui, draft: &mut Draft, monitor: &Monitor, side: &str) {
     let options: BTreeSet<u8> = known.iter().chain(&monitor.current).chain(sides.values()).copied().collect();
     let mut chosen = sides.get(side).copied();
     let text = chosen.map_or(t(KEEP).to_string(), input_name);
-    egui::ComboBox::from_id_salt((&monitor.key, side)).selected_text(text).width(150.0).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt((&monitor.key, side)).selected_text(text).width(148.0).show_ui(ui, |ui| {
         ui.selectable_value(&mut chosen, None, t(KEEP));
         for value in options {
             ui.selectable_value(&mut chosen, Some(value), input_name(value));

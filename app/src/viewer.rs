@@ -1,9 +1,11 @@
 //! 观看的一方：接收画面，并把键鼠操作送过去。
 use crate::link::{self, Outlet};
 use crate::picture::{Patch, expand};
-use crate::{Event, Notify};
+use crate::{Event, Notify, audio, clipboard, log};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -25,6 +27,9 @@ struct Inside {
     frames: usize,
     screen: usize,
     screens: usize,
+    audio_on: Arc<AtomicBool>,
+    clip: Option<Arc<clipboard::Sync>>,
+    pending_drop: Option<(Vec<PathBuf>, Option<[f64; 2]>)>,
 }
 
 /// 一条正在看的画面。丢掉它就断开。
@@ -50,6 +55,26 @@ impl Remote {
 
 impl Stream {
     pub fn start(address: SocketAddr, code: &str, mode: &str, size: (u32, u32), fps: f64, notify: Notify) -> Self {
+        Self::start_inner(address, code, mode, size, fps, None, false, notify)
+    }
+
+    /// 完整远程控制流：同时开启声音同步（可静音）和双向剪贴板/文件共享。
+    pub fn start_view(address: SocketAddr, code: &str, size: (u32, u32), fps: f64, audio: bool, notify: Notify) -> Self {
+        Self::start_inner(address, code, "view", size, fps, Some(audio), true, notify)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        address: SocketAddr,
+        code: &str,
+        mode: &str,
+        size: (u32, u32),
+        fps: f64,
+        audio: Option<bool>,
+        clip: bool,
+        notify: Notify,
+    ) -> Self {
+        let audio_on = Arc::new(AtomicBool::new(audio.unwrap_or(false)));
         let inside = Arc::new(Mutex::new(Inside {
             state: State::Connecting,
             outlet: None,
@@ -59,17 +84,48 @@ impl Stream {
             frames: 0,
             screen: 0,
             screens: 1,
+            audio_on: audio_on.clone(),
+            clip: None,
+            pending_drop: None,
         }));
-        let first = json!({"mode": mode, "size": [size.0, size.1], "fps": fps}).to_string();
+        let mut first = json!({"mode": mode, "size": [size.0, size.1], "fps": fps});
+        if let Some(on) = audio {
+            first["audio"] = json!(on);
+        }
+        if clip {
+            first["clip"] = json!(true);
+        }
+        let first = first.to_string();
         let (shared, code) = (inside.clone(), code.to_string());
         thread::spawn(move || {
-            let _ = run(address, &code, &first, &shared, &notify);
+            let _ = run(address, &code, &first, audio.is_some(), clip, &audio_on, &shared, &notify);
             let mut inside = shared.lock().unwrap();
-            (inside.state, inside.outlet) = (State::Closed, None);
+            (inside.state, inside.outlet, inside.clip) = (State::Closed, None, None);
             drop(inside);
             notify(Event::Redraw);
         });
         Self(inside)
+    }
+
+    pub fn set_audio(&self, on: bool) {
+        let inside = self.0.lock().unwrap();
+        inside.audio_on.store(on, Ordering::Relaxed);
+        if let Some(outlet) = &inside.outlet {
+            outlet.send(b'J', json!({"audio": on}).to_string().as_bytes());
+        }
+    }
+
+    /// 跨屏拖拽文件：连上后立刻发送（还在握手中则暂存，连上自动发出）。
+    pub fn drop_files(&self, paths: Vec<PathBuf>, drop_at: Option<[f64; 2]>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut inside = self.0.lock().unwrap();
+        if let Some(clip) = &inside.clip {
+            clip.send_files(paths, drop_at);
+        } else {
+            inside.pending_drop = Some((paths, drop_at));
+        }
     }
 
     pub fn state(&self) -> State {
@@ -108,15 +164,47 @@ impl Drop for Stream {
     }
 }
 
-fn run(address: SocketAddr, code: &str, first: &str, shared: &Mutex<Inside>, notify: &Notify) -> Option<()> {
-    let (outlet, mut inlet) = link::connect(address, code, 64 << 20).ok()?;
+#[allow(clippy::too_many_arguments)]
+fn run(
+    address: SocketAddr,
+    code: &str,
+    first: &str,
+    with_audio: bool,
+    with_clip: bool,
+    audio_on: &AtomicBool,
+    shared: &Mutex<Inside>,
+    notify: &Notify,
+) -> Option<()> {
+    log::info("viewer", format!("connecting to {address}"));
+    let (outlet, mut inlet) = match link::connect(address, code, 64 << 20) {
+        Ok(pair) => pair,
+        Err(err) => {
+            log::warn("viewer", format!("connect to {address} failed: {err}"));
+            return None;
+        }
+    };
+    log::info("viewer", format!("connected to {address}"));
     outlet.send(b'J', first.as_bytes());
-    {
+    let player = with_audio.then(|| {
+        let p = audio::Player::start();
+        p.set_muted(!audio_on.load(Ordering::Relaxed));
+        p
+    });
+    let clip = with_clip.then(|| {
+        let n = notify.clone();
+        Arc::new(clipboard::Sync::start(outlet.clone(), true, Arc::new(move |msg| n(Event::Toast(msg))), None))
+    });
+    let queued_drop = {
         let mut inside = shared.lock().unwrap();
         if inside.stopped {
             return None;
         }
         inside.outlet = Some(outlet);
+        inside.clip = clip.clone();
+        inside.pending_drop.take()
+    };
+    if let (Some((paths, drop_at)), Some(c)) = (queued_drop, &clip) {
+        c.send_files(paths, drop_at);
     }
     loop {
         let (kind, payload) = inlet.receive().ok()?;
@@ -131,6 +219,22 @@ fn run(address: SocketAddr, code: &str, first: &str, shared: &Mutex<Inside>, not
                 inside.patches.extend(patches);
                 inside.frames += 1;
                 inside.state = State::Live;
+            }
+            b'S' => {
+                if let Some(player) = &player {
+                    let muted = !audio_on.load(Ordering::Relaxed);
+                    player.set_muted(muted);
+                    if !muted {
+                        player.push(&payload);
+                    }
+                }
+                continue;
+            }
+            b'C' | b'D' => {
+                if let Some(clip) = &clip {
+                    clip.handle(kind, &payload);
+                }
+                continue;
             }
             b'J' => {
                 let message: Value = serde_json::from_slice(&payload).ok()?;

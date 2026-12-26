@@ -216,7 +216,7 @@ mod ddc {
                 let current = retry(|| {
                     let mut value = 0;
                     let done = unsafe { GetVCPFeatureAndVCPFeatureReply(handle, INPUT, None, &mut value, None) };
-                    (done != 0).then_some(value as u8) // 有些显示器会在高字节重复一遍
+                    (done != 0).then_some(value as u8).filter(|&v| v != 0) // 有些显示器会在高字节重复一遍，0 表示无效输入源
                 });
                 let inputs = if current.is_some() { parse_inputs(&capabilities(handle)) } else { vec![] };
                 list.push(Monitor { key, name, current, inputs });

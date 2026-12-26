@@ -1,9 +1,10 @@
 //! 远程窗口：显示对方的画面，并把键鼠操作送过去。
 use super::*;
-use eframe::egui::{Align2, Event as Input, PointerButton, Rect, TextureHandle, TextureOptions, ViewportCommand, pos2};
+use eframe::egui::{Align2, Event as Input, PointerButton, Rect, Sense, TextureHandle, TextureOptions, ViewportCommand, pos2};
 use serde_json::json;
 use shibaflip::geometry::wanted;
 use shibaflip::viewer::State;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 pub const NO_PICTURE: &str = "对方锁屏了，或没有录屏权限";
@@ -18,14 +19,30 @@ pub struct Screen(Option<TextureHandle>);
 
 impl Screen {
     pub fn update(&mut self, stream: &Stream, ctx: &Context) {
+        self.update_named("remote", stream, ctx);
+    }
+
+    pub fn update_named(&mut self, name: &str, stream: &Stream, ctx: &Context) {
         let Some(update) = stream.take() else { return };
         let size = [update.size.0, update.size.1];
+        if size[0] == 0 || size[1] == 0 {
+            return;
+        }
         let options = TextureOptions::LINEAR;
         if self.0.as_ref().is_none_or(|t| t.resolution() != size) {
-            self.0 = Some(ctx.load_texture("remote", egui::ColorImage::filled(size, Color32::BLACK), options));
+            self.0 = Some(ctx.load_texture(name, egui::ColorImage::filled(size, Color32::BLACK), options));
         }
         if let Some(texture) = &mut self.0 {
             for patch in update.patches {
+                // 严格边界校验，防止切屏或改分辨率瞬间因尺寸错位触发 egui 纹理断言闪退
+                if patch.width == 0
+                    || patch.height == 0
+                    || patch.x.saturating_add(patch.width) > size[0]
+                    || patch.y.saturating_add(patch.height) > size[1]
+                    || patch.data.len() != patch.width * patch.height * 4
+                {
+                    continue;
+                }
                 let image = egui::ColorImage::from_rgba_premultiplied([patch.width, patch.height], &patch.data);
                 texture.set_partial([patch.x, patch.y], image, options);
             }
@@ -36,6 +53,9 @@ impl Screen {
     pub fn draw(&self, ui: &Ui, area: Rect) -> Option<Rect> {
         let texture = self.0.as_ref()?;
         let size = texture.resolution_vec2();
+        if size.x <= 0.0 || size.y <= 0.0 || area.width() <= 0.0 || area.height() <= 0.0 {
+            return None;
+        }
         let scale = ui.ctx().pixels_per_point();
         let mut size = size * (area.width() / size.x).min(area.height() / size.y);
         let real = texture.resolution_vec2() / scale;
@@ -51,6 +71,7 @@ impl Screen {
 
 pub struct View {
     pub side: String,
+    pub peer_ip: IpAddr,
     stream: Stream,
     screen: Screen,
     area: Area,
@@ -58,17 +79,28 @@ pub struct View {
     /// 窗口大小变了，等停下来再告诉对方。
     resized: Option<Instant>,
     captured: bool,
+    /// 只发送一次 ContentProtected，避免每帧重复调用 Win32 SetWindowDisplayAffinity 引发驱动异常。
+    protected: bool,
     /// 窗口已经画过几次。先按普通窗口出现在正确的显示器上，再变成全屏。
     drawn: u8,
+    /// 搬移到本机另一块显示器时的多帧过渡阶段（复用同一 GL 上下文，避免重建 viewport 导致闪退）。
+    relocating: u8,
     since: Instant,
+    /// 切屏或文件同步时的短暂提示文字。
+    notice: Option<(String, Instant)>,
 }
 
 impl View {
-    pub fn next_screen(&self) {
-        let (screen, count) = self.stream.screen();
-        if count > 1 {
-            self.stream.remote().send(json!({"screen": (screen + 1) % count}));
-        }
+    pub fn viewport_id(&self) -> ViewportId {
+        id()
+    }
+
+    pub fn screen_info(&self) -> (usize, usize) {
+        self.stream.screen()
+    }
+
+    pub fn drop_files(&self, paths: Vec<PathBuf>, drop_at: Option<[f64; 2]>) {
+        self.stream.drop_files(paths, drop_at);
     }
 
     fn mouse(&self, ctx: &Context, place: Rect) {
@@ -109,7 +141,7 @@ impl App {
     pub fn open_view(&mut self, side: &str, address: SocketAddr, area: Area, ctx: &Context) {
         // 窗口不关，只换画面，所以切换很快
         let old = self.view.take();
-        let (area, drawn) = old.as_ref().map_or((area, 0), |v| (v.area, v.drawn));
+        let (area, drawn, protected) = old.as_ref().map_or((area, 0, false), |v| (v.area, v.drawn, v.protected));
         let window = match &old {
             Some(view) => view.asked,
             None => {
@@ -119,11 +151,26 @@ impl App {
         };
         let asked = if old.is_some() { window } else { wanted(window, self.settings.height) };
         self.capture(None);
-        let stream = Stream::start(address, &self.settings.lan_code, "view", asked, 60.0, self.notify.clone());
+        let stream = Stream::start_view(address, &self.settings.lan_code, asked, 60.0, self.settings.audio, self.notify.clone());
         let screen = Screen::default();
         let (side, captured) = (side.to_string(), false);
-        self.view = Some(View { side, stream, screen, area, asked, resized: None, captured, drawn, since: Instant::now() });
+        self.view = Some(View {
+            side,
+            peer_ip: address.ip(),
+            stream,
+            screen,
+            area,
+            asked,
+            resized: None,
+            captured,
+            protected,
+            drawn,
+            relocating: 0,
+            since: Instant::now(),
+            notice: None,
+        });
         ctx.send_viewport_cmd_to(id(), ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     pub fn close_view(&mut self) {
@@ -133,9 +180,57 @@ impl App {
         }
     }
 
+    /// 切换屏幕：对方是多屏时切换对方屏幕；对方只有单屏而本机是多屏时，把远程窗口移到本机另一块屏幕。
+    pub fn next_screen(&mut self, ctx: &Context) {
+        let Some(view) = &mut self.view else { return };
+        let (screen, count) = view.stream.screen();
+        if count > 1 {
+            let next = (screen + 1) % count;
+            view.stream.remote().send(json!({"screen": next}));
+            view.notice = Some((tf("屏幕 {} / {}", &[&(next + 1), &count]), Instant::now() + Duration::from_secs(2)));
+            log::info("ui", format!("switched remote display of {} to {}/{}", view.side, next + 1, count));
+            ctx.request_repaint();
+            return;
+        }
+        let local = desktop::screens();
+        if local.len() > 1 {
+            let current = local.iter().position(|a| *a == view.area).unwrap_or(0);
+            let next_idx = (current + 1) % local.len();
+            view.area = local[next_idx];
+            view.relocating = 1;
+            view.resized = None;
+            view.notice = Some((tf("已移到屏幕 {} / {}", &[&(next_idx + 1), &local.len()]), Instant::now() + Duration::from_secs(2)));
+            log::info(
+                "ui",
+                format!("moving remote view of {} to local display {}/{} ({:?})", view.side, next_idx + 1, local.len(), view.area),
+            );
+            ctx.request_repaint();
+            return;
+        }
+        view.notice = Some((t("对方和本机都只有一个屏幕").into(), Instant::now() + Duration::from_secs(2)));
+        ctx.request_repaint();
+    }
+
     pub fn set_full(&mut self, full: bool) {
         self.settings.full = full;
         self.save();
+    }
+
+    pub fn set_audio(&mut self, on: bool) {
+        self.settings.audio = on;
+        self.save();
+        if let Some(view) = &self.view {
+            view.stream.set_audio(on);
+        }
+    }
+
+    pub fn toast(&mut self, text: String) {
+        if let Some(view) = &mut self.view {
+            view.notice = Some((text, Instant::now() + Duration::from_secs(3)));
+        } else {
+            self.bar.hint(&text);
+            self.say(text);
+        }
     }
 
     fn capture(&self, _view: Option<&View>) {
@@ -152,20 +247,90 @@ impl App {
             .with_icon(ICON.clone())
             .with_inner_size(vec2(part(area.width, 2.0 / 3.0), part(area.height, 2.0 / 3.0)))
             .with_position(pos2(part(area.x, 1.0) + part(area.width, 1.0 / 6.0), part(area.y, 1.0) + part(area.height, 1.0 / 6.0)));
-        if view.drawn >= 2 {
+        if view.drawn >= 2 && view.relocating == 0 {
             builder = builder.with_fullscreen(self.settings.full);
         }
         let mut keep = true;
         ctx.show_viewport_immediate(id(), builder, |ui, _| {
             let ctx = ui.ctx().clone();
+            if !view.protected {
+                view.protected = true;
+                ctx.send_viewport_cmd(ViewportCommand::ContentProtected(true));
+            }
             if view.drawn < 2 {
                 view.drawn += 1;
+                ctx.request_repaint();
+            }
+            // 安全地将现有远程窗口移到另一块本地显示器（退出全屏 -> 移动位置 -> 恢复全屏）
+            if view.relocating > 0 {
+                match view.relocating {
+                    1 => {
+                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                        view.relocating = 2;
+                    }
+                    2 => {
+                        let scale = unit(&ctx);
+                        let pos = pos2(
+                            (area.x as f32 + area.width as f32 / 6.0) / scale,
+                            (area.y as f32 + area.height as f32 / 6.0) / scale,
+                        );
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                        view.relocating = 3;
+                    }
+                    _ => {
+                        if self.settings.full {
+                            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                        }
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                        view.relocating = 0;
+                    }
+                }
                 ctx.request_repaint();
             }
             let window = ui.max_rect();
             ui.painter().rect_filled(window, 0.0, Color32::BLACK);
             view.screen.update(&view.stream, &ctx);
             let place = view.screen.draw(ui, window);
+
+            // 支持直接拖文件到远程画面任意位置：拖拽时实时同步对方光标位置，松手后传输并在对应落点粘贴
+            let (file_hover, dropped_paths): (bool, Vec<PathBuf>) = ctx.input(|i| {
+                let paths = i
+                    .raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect();
+                (!i.raw.hovered_files.is_empty(), paths)
+            });
+            let drag_ratio = |rect: Rect| {
+                let scale = unit(&ctx);
+                let outer = ctx.input(|i| i.viewport().outer_rect.map_or(Pos2::ZERO, |r| r.min));
+                let spot = desktop::cursor()
+                    .map(|(cx, cy)| pos2(cx as f32 / scale - outer.x, cy as f32 / scale - outer.y))
+                    .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+                    .unwrap_or_else(|| rect.center());
+                let rel = (spot - rect.min) / rect.size();
+                [rel.x.clamp(0.0, 1.0) as f64, rel.y.clamp(0.0, 1.0) as f64]
+            };
+            if file_hover {
+                if let Some(rect) = place {
+                    let rel = drag_ratio(rect);
+                    view.stream.remote().send(json!({"m": [rel[0] as f32, rel[1] as f32]}));
+                }
+                ui.painter().rect_stroke(window.shrink(6.0), 10.0, (2.5, Color32::from_white_alpha(210)), egui::StrokeKind::Inside);
+                let label = t("松开鼠标，将文件复制到此处");
+                let galley = ui.painter().layout_no_wrap(label.into(), FontId::proportional(14.5), Color32::WHITE);
+                let pill = Align2::CENTER_TOP.anchor_size(window.center_top() + vec2(0.0, 22.0), galley.size());
+                ui.painter().rect_filled(pill.expand2(vec2(18.0, 9.0)), 10.0, Color32::from_black_alpha(205));
+                ui.painter().galley(pill.min, galley, Color32::WHITE);
+                ctx.request_repaint_after(Duration::from_millis(25));
+            }
+            if !dropped_paths.is_empty() {
+                let drop_at = place.map(drag_ratio);
+                log::info("ui", format!("files dropped onto remote view {} ({} item(s), at={drop_at:?})", view.side, dropped_paths.len()));
+                view.stream.drop_files(dropped_paths, drop_at);
+            }
             let text = match view.stream.state() {
                 State::Connecting => t("正在连接…"),
                 State::Blocked => t(NO_PICTURE),
@@ -177,6 +342,39 @@ impl App {
             };
             if !text.is_empty() {
                 ui.painter().text(window.center(), Align2::CENTER_CENTER, text, FontId::proportional(15.0), Color32::from_gray(0x99));
+            }
+            // 对方有多块显示器时，在右上角提供极简悬浮切屏小条（不抢焦点）
+            let (cur_screen, screen_count) = view.stream.screen();
+            let mut clicked_switcher = false;
+            if screen_count > 1 && text.is_empty() {
+                let pill_w = screen_count as f32 * 26.0 + 8.0;
+                let pill_rect = Rect::from_min_size(pos2(window.max.x - pill_w - 14.0, window.min.y + 12.0), vec2(pill_w, 24.0));
+                ui.painter().rect_filled(pill_rect, 12.0, Color32::from_black_alpha(150));
+                for idx in 0..screen_count {
+                    let btn = Rect::from_min_size(pos2(pill_rect.min.x + 4.0 + idx as f32 * 26.0, pill_rect.min.y + 3.0), vec2(24.0, 18.0));
+                    let resp = ui.interact(btn, ui.scope_id().with(("disp", idx)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let active = idx == cur_screen;
+                    if active {
+                        ui.painter().rect_filled(btn, 9.0, Color32::WHITE);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(btn, 9.0, Color32::from_white_alpha(45));
+                    }
+                    ui.painter().text(
+                        btn.center(),
+                        Align2::CENTER_CENTER,
+                        (idx + 1).to_string(),
+                        FontId::proportional(11.0),
+                        if active { Color32::from_gray(0x1A) } else { Color32::WHITE },
+                    );
+                    if resp.clicked() {
+                        clicked_switcher = true;
+                        if idx != cur_screen {
+                            view.stream.remote().send(json!({"screen": idx}));
+                            view.notice = Some((tf("屏幕 {} / {}", &[&(idx + 1), &screen_count]), Instant::now() + Duration::from_secs(2)));
+                            log::info("ui", format!("switched remote display of {} to {}/{}", view.side, idx + 1, screen_count));
+                        }
+                    }
+                }
             }
             // 刚进来时告诉用户怎么回去
             let left = 5.0 - view.since.elapsed().as_secs_f32();
@@ -190,9 +388,23 @@ impl App {
                 ui.painter().galley(place.min, words, Color32::WHITE);
                 ctx.request_repaint_after(Duration::from_millis(if left > 1.0 { 200 } else { 30 }));
             }
+            // 切屏或文件同步时的短暂浮层提示
+            if let Some((words, until)) = &view.notice {
+                let remain = until.saturating_duration_since(Instant::now()).as_secs_f32();
+                if remain > 0.0 {
+                    let strength = (remain * 2.0).min(1.0);
+                    let galley = ui.painter().layout_no_wrap(words.clone(), FontId::proportional(14.0), Color32::WHITE.gamma_multiply(strength));
+                    let spot = Align2::CENTER_TOP.anchor_size(window.center_top() + vec2(0.0, 36.0), galley.size());
+                    ui.painter().rect_filled(spot.expand2(vec2(16.0, 8.0)), 10.0, Color32::from_black_alpha((190.0 * strength) as u8));
+                    ui.painter().galley(spot.min, galley, Color32::WHITE);
+                    ctx.request_repaint_after(Duration::from_millis(if remain > 0.5 { 120 } else { 30 }));
+                } else {
+                    view.notice = None;
+                }
+            }
             // 拖动边框时别一直请求
             let size = wanted(pixels(&ctx), self.settings.height);
-            if size == view.asked || view.drawn < 2 {
+            if size == view.asked || view.drawn < 2 || view.relocating > 0 {
                 view.resized = None;
             } else {
                 let since = *view.resized.get_or_insert_with(Instant::now);
@@ -205,7 +417,7 @@ impl App {
             }
             let (focused, closing) = ctx.input(|i| (i.viewport().focused == Some(true), i.viewport().close_requested()));
             keep &= !closing;
-            if let (Some(place), true) = (place, focused) {
+            if let (Some(place), true) = (place, focused && !clicked_switcher && !file_hover) {
                 view.mouse(&ctx, place);
             }
             if focused != view.captured {
