@@ -376,6 +376,26 @@ impl App {
         self.settings.endpoints.get(side).and_then(|raw| rdp::parse(raw))
     }
 
+    /// 该电脑当前是否在线/可连接（用于悬浮条和主窗口卡片的在线/断开红色提示）。
+    fn is_side_online(&self, side: &str) -> bool {
+        if side == self.settings.this_pc {
+            return true;
+        }
+        if self.places.get(side).is_some_and(|p| p.address.port() != 0) {
+            return true;
+        }
+        if self.relay_peers.get(side).is_some_and(|p| p.remote) {
+            return true;
+        }
+        if self.settings.endpoints.get(side).is_some_and(|s| !s.trim().is_empty()) {
+            return true;
+        }
+        if !self.settings.targets(side).is_empty() {
+            return true;
+        }
+        self.device.is_connected() && self.power.get(side) == Some(&true)
+    }
+
     /// 目标电脑是否可通过公网远程（中继在线或已配置远程地址），且当前不在局域网里。
     fn remote_only_kind(&self, side: &str) -> Option<bool> {
         if side == self.settings.this_pc || self.places.contains_key(side) || !code::is_strong(&self.settings.lan_code) {

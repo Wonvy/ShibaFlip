@@ -8,6 +8,7 @@ const GAP: f32 = 14.0;
 const MARGIN: f32 = 22.0;
 const FOOTER: f32 = 40.0;
 const ONLINE: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
+const OFFLINE: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
 const REMOTE_ONLINE: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
 const REMOTE_PILL: Color32 = Color32::from_rgb(0x25, 0x63, 0xEB);
 const RDP_PILL: Color32 = Color32::from_rgb(0x7C, 0x3A, 0xED);
@@ -296,40 +297,53 @@ impl App {
                     _ if self.relay_peers.get(&side).is_some_and(|p| !p.remote) => t("未开启远程"),
                     _ => t("离线"),
                 };
-                ui.painter().text(preview_rect.center(), Align2::CENTER_CENTER, status_label, FontId::proportional(12.0), Color32::from_gray(0x7A));
+                ui.painter().text(preview_rect.center(), Align2::CENTER_CENTER, status_label, FontId::proportional(12.0), Color32::from_rgb(0xF8, 0x71, 0x71));
             }
             ui.painter().rect_stroke(preview_rect, 9.0, (1.0, Color32::from_white_alpha(18)), egui::StrokeKind::Inside);
 
-            // 下半部分：字母徽章 + 电脑名称 + 在线状态点（绿=局域网直连，蓝=公网远程，灰=离线）
+            // 下半部分：字母徽章 + 电脑名称 + 在线状态点（绿=局域网，蓝=公网，紫=RDP，红=断开/离线）
+            let offline = !self.is_side_online(&side);
             let footer_y = place.max.y - FOOTER / 2.0;
             let badge = Rect::from_center_size(pos2(place.min.x + 22.0, footer_y), vec2(22.0, 22.0));
-            ui.painter().rect_filled(badge, CornerRadius::same(6), if active { ink() } else { shade(0xDF, 0x3D) });
-            ui.painter().text(
-                badge.center(),
-                Align2::CENTER_CENTER,
-                &side,
-                FontId::proportional(12.0),
-                if active { paper() } else { ink() },
-            );
+            let badge_fill = if active {
+                ink()
+            } else if offline {
+                Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 48)
+            } else {
+                shade(0xDF, 0x3D)
+            };
+            let badge_text = if active {
+                paper()
+            } else if offline {
+                OFFLINE
+            } else {
+                ink()
+            };
+            ui.painter().rect_filled(badge, CornerRadius::same(6), badge_fill);
+            ui.painter().text(badge.center(), Align2::CENTER_CENTER, &side, FontId::proportional(12.0), badge_text);
             let name_max_w = (card.x - 62.0).max(40.0);
             let name = ui.painter().layout(self.settings.name(&side), FontId::proportional(13.0), ink(), name_max_w);
             let name_pos = pos2(badge.max.x + 8.0, footer_y - name.size().y / 2.0);
             ui.painter().with_clip_rect(Rect::from_min_max(pos2(badge.max.x + 6.0, place.max.y - FOOTER), pos2(place.max.x - 22.0, place.max.y)))
                 .galley(name_pos, name, ink());
-            let dot_color = if lan_online {
+            let dot_color = if offline {
+                OFFLINE
+            } else if lan_online {
                 ONLINE
             } else if rdp_target.is_some() {
                 RDP_PILL
             } else if remote_kind.is_some() {
                 REMOTE_ONLINE
             } else {
-                shade(0xB8, 0x55)
+                ONLINE
             };
             ui.painter().circle_filled(pos2(place.max.x - 14.0, footer_y), 3.5, dot_color);
 
-            // 卡片描边（当前电脑或悬停时更清晰）
+            // 卡片描边（当前电脑高对比，断开的卡片带淡红提示框）
             let border = if self.cards.holds(&side) || active {
                 (1.5, ink().gamma_multiply(if active { 0.85 } else { 0.6 }))
+            } else if offline {
+                (1.2, OFFLINE.gamma_multiply(0.55 + 0.3 * lit))
             } else {
                 (1.0, shade(0xE0, 0x38).lerp_to_gamma(muted(), lit * 0.65))
             };

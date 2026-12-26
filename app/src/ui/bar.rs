@@ -170,15 +170,31 @@ impl App {
                     .and_then(|_| self.bar.preview.as_ref().map(|p| p.side.clone()))
             })
         };
-        // 悬停非当前格时，从中心平滑展开柔和底色卡片
+        // 非当前格底色：断开/离线显示淡红色提示，悬停时从中心平滑展开
+        let dark = ui.ctx().theme() == egui::Theme::Dark;
+        let off_fill = if dark {
+            Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 72)
+        } else {
+            Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 36)
+        };
+        let off_hover = if dark {
+            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 115)
+        } else {
+            Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 64)
+        };
+        let off_text = if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xDC, 0x26, 0x26) };
         for (cell, side) in &cells {
             if side == self.shown() {
                 continue;
             }
+            let offline = !self.is_side_online(side);
             let lit = ui
                 .ctx()
                 .animate_bool_with_time(egui::Id::unique(("bar-hover", side)), hovered.as_deref() == Some(side.as_str()), 0.13);
-            if lit > 0.01 {
+            if offline {
+                let inner = Rect::from_center_size(cell.center(), (cell.size() - vec2(4.0, 4.0)) * (0.92 + 0.08 * lit));
+                painter.rect_filled(inner, 4.0, off_fill.lerp_to_gamma(off_hover, lit));
+            } else if lit > 0.01 {
                 let inner = Rect::from_center_size(cell.center(), (cell.size() - vec2(4.0, 4.0)) * (0.72 + 0.28 * lit));
                 painter.rect_filled(inner, 4.0, shade(0xE6, 0x36).gamma_multiply(lit));
             }
@@ -199,14 +215,21 @@ impl App {
             let block = Rect::from_min_size(next.to_pos2(), CELL).shrink(shrink);
             painter.rect_filled(block, 4.0, ink());
         }
-        // 字母绘制：悬停时从中心平滑放大字号
+        // 字母绘制：断开的显示红色，悬停时从中心平滑放大字号
         for (cell, side) in &cells {
             let active = side == self.shown();
+            let offline = !active && !self.is_side_online(side);
             let lit = ui
                 .ctx()
                 .animate_bool_with_time(egui::Id::unique(("bar-text", side)), hovered.as_deref() == Some(side.as_str()), 0.13);
             let font_size = 10.5 + 2.0 * lit;
-            let col = if active { paper() } else { ink() };
+            let col = if active {
+                paper()
+            } else if offline {
+                off_text
+            } else {
+                ink()
+            };
             painter.text(cell.center(), Align2::CENTER_CENTER, side, FontId::proportional(font_size), col);
         }
     }
