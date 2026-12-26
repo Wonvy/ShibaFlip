@@ -116,7 +116,7 @@ struct App {
 
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: bar::builder().with_inner_size(vec2(54.0, 14.0)),
+        viewport: bar::builder().with_inner_size(vec2(60.0, 26.0)),
         // 几个窗口轮流等显示器刷新会互相拖慢；只在有变化时才重画，所以不需要等
         glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
         persist_window: false,

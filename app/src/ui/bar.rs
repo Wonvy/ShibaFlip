@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 const BAR: &str = "ShibaFlip-bar";
 const PER_ROW: usize = 12;
-const CELL: egui::Vec2 = vec2(24.0, 20.0);
+const CELL: egui::Vec2 = vec2(30.0, 26.0);
 const PREVIEW: egui::Vec2 = vec2(320.0, 180.0);
 const MENU: egui::Vec2 = vec2(210.0, 248.0);
 const GAP: f32 = 4.0;
@@ -170,67 +170,100 @@ impl App {
                     .and_then(|_| self.bar.preview.as_ref().map(|p| p.side.clone()))
             })
         };
-        // 非当前格底色：断开/离线显示淡红色提示，悬停时从中心平滑展开
+        // 非当前格底色：断开/离线显示红色提示，悬停时卡片与字母一起从中心明显放大并浮在上方
         let dark = ui.ctx().theme() == egui::Theme::Dark;
         let off_fill = if dark {
-            Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 72)
+            Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 78)
         } else {
-            Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 36)
+            Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 38)
         };
         let off_hover = if dark {
-            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 115)
+            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 180)
         } else {
-            Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 64)
+            Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 86)
         };
+        let off_stroke = if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xEF, 0x44, 0x44) };
         let off_text = if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xDC, 0x26, 0x26) };
+        let hover_fill = if dark { Color32::from_rgb(0x3D, 0x3D, 0x44) } else { Color32::from_rgb(0xE4, 0xE4, 0xEA) };
+        let hover_stroke = if dark { Color32::from_rgb(0x62, 0x62, 0x6E) } else { Color32::from_rgb(0xC2, 0xC2, 0xCC) };
         let shown = self.shown();
-        for (cell, side) in &cells {
-            if *side == shown {
-                continue;
-            }
-            let offline = !self.is_side_online(side);
-            let lit = ui
-                .ctx()
-                .animate_bool_with_time(egui::Id::unique(("bar-hover", side)), hovered.as_deref() == Some(side.as_str()), 0.13);
-            if offline {
-                let inner = Rect::from_center_size(cell.center(), (cell.size() - vec2(4.0, 4.0)) * (0.92 + 0.08 * lit));
-                painter.rect_filled(inner, 4.0, off_fill.lerp_to_gamma(off_hover, lit));
-            } else if lit > 0.01 {
-                let inner = Rect::from_center_size(cell.center(), (cell.size() - vec2(4.0, 4.0)) * (0.72 + 0.28 * lit));
-                painter.rect_filled(inner, 4.0, shade(0xE6, 0x36).gamma_multiply(lit));
-            }
-        }
-        // 深色/高对比滑块滑到眼前这台电脑上
-        if let Some((cell, _)) = cells.iter().find(|(_, side)| *side == shown) {
+        let active_origin = cells.iter().find(|(_, side)| *side == shown).map(|(cell, _)| {
             let at = *self.bar.block.get_or_insert(cell.min.to_vec2());
             let mut next = at;
             sort::glide(ui.ctx(), &mut next, cell.min.to_vec2());
             self.bar.block = Some(next);
-            let active_lit = ui.ctx().animate_bool_with_time(
-                egui::Id::unique(("bar-active-hover", &shown)),
-                hovered.as_deref() == Some(shown.as_str()),
-                0.13,
-            );
-            let shrink = 2.0 - 1.2 * active_lit;
-            let block = Rect::from_min_size(next.to_pos2(), CELL).shrink(shrink);
-            painter.rect_filled(block, 4.0, ink());
+            next.to_pos2()
+        });
+        struct Item {
+            cell: Rect,
+            side: String,
+            lit: f32,
+            active: bool,
+            offline: bool,
         }
-        // 字母绘制：断开的显示红色，悬停时从中心平滑放大字号
-        for (cell, side) in &cells {
-            let active = *side == shown;
-            let offline = !active && !self.is_side_online(side);
-            let lit = ui
-                .ctx()
-                .animate_bool_with_time(egui::Id::unique(("bar-text", side)), hovered.as_deref() == Some(side.as_str()), 0.13);
-            let font_size = 10.5 + 2.0 * lit;
-            let col = if active {
-                paper()
-            } else if offline {
-                off_text
+        let mut items: Vec<Item> = cells
+            .into_iter()
+            .map(|(cell, side)| {
+                let active = side == shown;
+                let offline = !active && !self.is_side_online(&side);
+                let lit = ui.ctx().animate_bool_with_time_and_easing(
+                    egui::Id::unique(("bar-hover", &side)),
+                    hovered.as_deref() == Some(side.as_str()),
+                    0.13,
+                    egui::emath::easing::cubic_out,
+                );
+                Item { cell, side, lit, active, offline }
+            })
+            .collect();
+        // 先画静止的格子，再画正在放大的悬停格，保证中心放大时浮在相邻格上方且不被遮挡
+        items.sort_by(|a, b| a.lit.total_cmp(&b.lit).then_with(|| a.active.cmp(&b.active)));
+        let bounds = whole.shrink(1.0);
+        let clamp_card = |center: Pos2, size: egui::Vec2| {
+            let size = vec2(size.x.min(bounds.width()), size.y.min(bounds.height()));
+            let mut rect = Rect::from_center_size(center, size);
+            if rect.min.x < bounds.min.x {
+                rect = rect.translate(vec2(bounds.min.x - rect.min.x, 0.0));
+            } else if rect.max.x > bounds.max.x {
+                rect = rect.translate(vec2(bounds.max.x - rect.max.x, 0.0));
+            }
+            if rect.min.y < bounds.min.y {
+                rect = rect.translate(vec2(0.0, bounds.min.y - rect.min.y));
+            } else if rect.max.y > bounds.max.y {
+                rect = rect.translate(vec2(0.0, bounds.max.y - rect.max.y));
+            }
+            rect
+        };
+        for item in &items {
+            let center = if item.active {
+                active_origin.map_or(item.cell.center(), |o| o + CELL * 0.5)
             } else {
-                ink()
+                item.cell.center()
             };
-            painter.text(cell.center(), Align2::CENTER_CENTER, side, FontId::proportional(font_size), col);
+            let radius = 5.0 + 0.5 * item.lit;
+            let (card, font_size, text_col) = if item.active {
+                let size = vec2(24.0 + 8.0 * item.lit, 19.0 + 5.0 * item.lit);
+                let card = clamp_card(center, size);
+                painter.rect_filled(card, radius, ink());
+                (card, 12.0 + 6.5 * item.lit, paper())
+            } else if item.offline {
+                let size = vec2(22.0 + 10.0 * item.lit, 18.0 + 6.0 * item.lit);
+                let card = clamp_card(center, size);
+                painter.rect_filled(card, radius, off_fill.lerp_to_gamma(off_hover, item.lit));
+                if item.lit > 0.01 {
+                    painter.rect_stroke(card, radius, (1.0, off_stroke.gamma_multiply(item.lit)), egui::StrokeKind::Inside);
+                }
+                let col = if dark { off_text.lerp_to_gamma(Color32::WHITE, item.lit) } else { off_text };
+                (card, 11.5 + 7.0 * item.lit, col)
+            } else {
+                let size = vec2(22.0 + 10.0 * item.lit, 18.0 + 6.0 * item.lit);
+                let card = clamp_card(center, size);
+                if item.lit > 0.01 {
+                    painter.rect_filled(card, radius, hover_fill.gamma_multiply(item.lit));
+                    painter.rect_stroke(card, radius, (1.0, hover_stroke.gamma_multiply(item.lit)), egui::StrokeKind::Inside);
+                }
+                (card, 11.5 + 7.0 * item.lit, ink())
+            };
+            painter.text(card.center(), Align2::CENTER_CENTER, &item.side, FontId::proportional(font_size), text_col);
         }
     }
 
@@ -618,7 +651,44 @@ impl App {
     }
 }
 
-/// 极简无边框圆角悬浮条：剥离 Win32 标题栏/系统按钮/外框，用 Windows 11 原生小圆角裁切，不抢焦点、不进任务栏。
+#[cfg(windows)]
+static ORIG_BAR_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(windows)]
+unsafe extern "system" fn bar_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCPAINT,
+    };
+    match msg {
+        // winit 在无边框窗口默认开启 MARKER_UNDECORATED_SHADOW，会在 WM_NCCALCSIZE 里强行
+        // 执行 rgrc[0].top += 1 / bottom += 1，导致顶部永远残留一道 1px 白/黑横线。
+        // 直接返回 0 且不改动矩形，让客户区严丝合缝铺满整个窗口。
+        WM_NCCALCSIZE => return LRESULT(0),
+        WM_NCPAINT => return LRESULT(0),
+        WM_ERASEBKGND => return LRESULT(1),
+        _ => {}
+    }
+    let orig = ORIG_BAR_PROC.load(std::sync::atomic::Ordering::Acquire);
+    if orig != 0 {
+        let proc_fn: unsafe extern "system" fn(
+            windows::Win32::Foundation::HWND,
+            u32,
+            windows::Win32::Foundation::WPARAM,
+            windows::Win32::Foundation::LPARAM,
+        ) -> LRESULT = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(Some(proc_fn), hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+/// 极简无边框圆角悬浮条：拦截 WM_NCCALCSIZE 彻底去除顶部 1px 横线，剥离 Win32 标题栏/系统按钮/外框，用 Windows 11 原生小圆角裁切，不抢焦点、不进任务栏。
 #[cfg(windows)]
 fn keep_out_of_the_way(frame: &eframe::Frame) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -632,14 +702,26 @@ fn keep_out_of_the_way(frame: &eframe::Frame) {
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
     let window = HWND(handle.hwnd.get() as *mut _);
     unsafe {
+        let hook = bar_wnd_proc as *const () as isize;
+        let cur_proc = GetWindowLongPtrW(window, GWLP_WNDPROC);
+        let mut changed = false;
+        if cur_proc != hook && cur_proc != 0 {
+            ORIG_BAR_PROC.store(cur_proc, std::sync::atomic::Ordering::Release);
+            SetWindowLongPtrW(window, GWLP_WNDPROC, hook);
+            changed = true;
+        }
         let style = GetWindowLongPtrW(window, GWL_STYLE);
         let strip = (WS_CAPTION | WS_BORDER | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0 as isize;
         let want_style = (style & !strip) | (WS_POPUP.0 as isize);
         let ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        let want_ex = (ex & !(WS_EX_WINDOWEDGE.0 as isize)) | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize;
+        let strip_ex = (WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE).0 as isize;
+        let want_ex = (ex & !strip_ex) | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize;
         if style != want_style || ex != want_ex {
             SetWindowLongPtrW(window, GWL_STYLE, want_style);
             SetWindowLongPtrW(window, GWL_EXSTYLE, want_ex);
+            changed = true;
+        }
+        if changed {
             let round = DWMWCP_ROUNDSMALL;
             let _ = DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), size_of::<u32>() as u32);
             let none = DWMWA_COLOR_NONE;
