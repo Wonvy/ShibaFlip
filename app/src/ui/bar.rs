@@ -13,7 +13,7 @@ const CELL: egui::Vec2 = vec2(30.0, 26.0);
 /// 开启“自动隐藏”后收起时的极细边条高度（保留足够命中高度，鼠标划过即可秒展开）。
 const PEEK_HEIGHT: f32 = 8.0;
 const PREVIEW: egui::Vec2 = vec2(320.0, 180.0);
-const MENU: egui::Vec2 = vec2(210.0, 274.0);
+const MENU_WIDTH: f32 = 216.0;
 const GAP: f32 = 4.0;
 /// 弹出时从下面这么远滑上来。
 const SLIDE: f32 = 8.0;
@@ -579,6 +579,19 @@ impl App {
         self.bar.file_drag = None;
         if response.secondary_clicked() {
             self.bar.quiet();
+            self.refresh_displays();
+            // 多屏时默认定位到悬浮条当前所在的那块显示器
+            if self.displays.len() > 1
+                && let Some((l, t, r, b)) = self.current_bar_rect(&ctx)
+            {
+                let (cx, cy) = ((l + r) / 2, (t + b) / 2);
+                if let Some(idx) = self.displays.iter().position(|d| {
+                    (d.area.x..d.area.x + d.area.width).contains(&cx)
+                        && (d.area.y..d.area.y + d.area.height).contains(&cy)
+                }) {
+                    self.display_pick = idx;
+                }
+            }
             self.bar.menu = Some(Menu::default());
             return;
         }
@@ -810,13 +823,24 @@ impl App {
         self.bar.preview_protected = prev_prot;
     }
 
+    fn menu_size(&self) -> egui::Vec2 {
+        let mode_rows = self
+            .displays
+            .get(self.display_pick)
+            .map(|d| display::quick_modes(d).len().div_ceil(2))
+            .unwrap_or(0);
+        let res_extra = if mode_rows > 0 { 30.0 + mode_rows as f32 * 26.0 } else { 0.0 };
+        vec2(MENU_WIDTH, 274.0 + res_extra)
+    }
+
     fn menu_window(&mut self, ctx: &Context) {
         if self.bar.menu.is_none() {
             return;
         }
-        let (x, y) = self.beside_bar(ctx, MENU);
+        let menu_size = self.menu_size();
+        let (x, y) = self.beside_bar(ctx, menu_size);
         let corner = Pos2::new(x as f32, y as f32) / unit(ctx);
-        let builder = floating("ShibaFlip-menu").with_inner_size(MENU).with_position(corner);
+        let builder = floating("ShibaFlip-menu").with_inner_size(menu_size).with_position(corner);
         let protected = self.watching > 0;
         let mut menu_prot = self.bar.menu_protected;
         let mut close = false;
@@ -839,7 +863,7 @@ impl App {
                 // 菜单没拿到焦点时，也要在点别处时收起。点悬浮条由它自己处理
                 let inside = |r: Option<Rect>| r.zip(desktop::cursor()).is_some_and(|(r, (x, y))| r.contains(pos2(x as f32, y as f32)));
                 let bar = ctx.input(|i| i.raw.viewports.get(&ViewportId::ROOT).and_then(|v| v.outer_rect));
-                let menu = Rect::from_min_size(corner, MENU).expand(SLIDE);
+                let menu = Rect::from_min_size(corner, menu_size).expand(SLIDE);
                 close |= desktop::mac::pressing() && !inside(Some(menu)) && !inside(bar);
                 ctx.request_repaint_after(Duration::from_millis(40));
             }
@@ -895,6 +919,64 @@ impl App {
             self.settings.height = height;
             self.save();
             return true;
+        }
+        // 本机显示器分辨率快速切换（2 列紧凑胶囊，方便录屏一键切 1080p / 原分辨率）
+        if let Some(disp) = self.displays.get(self.display_pick).cloned() {
+            let quick = display::quick_modes(&disp);
+            if !quick.is_empty() {
+                let sep = ui.allocate_space(vec2(ui.available_width(), 6.0)).1;
+                ui.painter().line_segment(
+                    [pos2(sep.min.x + 4.0, sep.center().y), pos2(sep.max.x - 4.0, sep.center().y)],
+                    (1.0, soft()),
+                );
+                let total_disp = self.displays.len();
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(t("本机分辨率")).size(11.0).color(muted()));
+                    if total_disp > 1 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let tag = format!("{} {}/{}", disp.label, self.display_pick + 1, total_disp);
+                            let btn = egui::Button::new(egui::RichText::new(tag).size(10.5).color(muted()))
+                                .frame_when_inactive(false)
+                                .min_size(vec2(0.0, 18.0));
+                            if ui.add(btn).clicked() {
+                                self.display_pick = (self.display_pick + 1) % total_disp;
+                            }
+                        });
+                    }
+                });
+                let cell_w = ((ui.available_width() - 4.0) / 2.0).floor();
+                let mut picked_mode: Option<(u32, u32)> = None;
+                for pair in quick.chunks(2) {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for mode in pair {
+                            let active = mode.width == disp.current.width && mode.height == disp.current.height;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(mode.label())
+                                    .size(11.5)
+                                    .color(if active { paper() } else { ink() }),
+                            )
+                            .fill(if active { ink() } else { soft() })
+                            .corner_radius(5.0)
+                            .min_size(vec2(cell_w, 24.0));
+                            if ui.add(btn).clicked() && !active {
+                                picked_mode = Some((mode.width, mode.height));
+                            }
+                        }
+                    });
+                }
+                let sep2 = ui.allocate_space(vec2(ui.available_width(), 6.0)).1;
+                ui.painter().line_segment(
+                    [pos2(sep2.min.x + 4.0, sep2.center().y), pos2(sep2.max.x - 4.0, sep2.center().y)],
+                    (1.0, soft()),
+                );
+                if let Some((w, h)) = picked_mode {
+                    self.switch_display_mode(&disp.id, w, h, &ctx);
+                    return true;
+                }
+            }
         }
         let screen_label = match &self.view {
             Some(view) => {

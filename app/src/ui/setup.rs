@@ -98,6 +98,7 @@ fn hairline(ui: &mut Ui) {
 
 impl App {
     pub fn open_setup(&mut self, ctx: &Context) {
+        self.refresh_displays();
         if self.draft.is_none() {
             let mut draft = Draft { values: self.settings.clone(), hint: String::new(), error: false, tab: Tab::Devices };
             draft.fill(&self.scanned);
@@ -113,7 +114,7 @@ impl App {
         let rows = draft.values.sides().len().clamp(1, 6);
         let table = rows as f32 * ROW + HEAD;
         let width = (FIXED + usable.len() as f32 * COLUMN + 68.0).clamp(540.0, 980.0);
-        let height = (214.0 + table).clamp(436.0, 540.0);
+        let height = (232.0 + table).clamp(496.0, 580.0);
         let builder = egui::ViewportBuilder::default()
             .with_icon(ICON.clone())
             .with_title(t("设置"))
@@ -443,6 +444,47 @@ impl App {
                 });
             });
             hairline(ui);
+            // 本机显示器分辨率快速切换（支持完整硬件分辨率列表与多屏选择）
+            if !self.displays.is_empty() {
+                let mut switch_to: Option<(String, u32, u32)> = None;
+                let count = self.displays.len();
+                let pick = self.display_pick.min(count - 1);
+                let disp = self.displays[pick].clone();
+                ui.horizontal(|ui| {
+                    ui.label(t("显示器分辨率"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut selected = (disp.current.width, disp.current.height);
+                        egui::ComboBox::from_id_salt("display_mode")
+                            .selected_text(disp.current.detail())
+                            .width(156.0)
+                            .show_ui(ui, |ui| {
+                                for m in &disp.modes {
+                                    ui.selectable_value(&mut selected, (m.width, m.height), m.detail());
+                                }
+                            });
+                        if selected != (disp.current.width, disp.current.height) {
+                            switch_to = Some((disp.id.clone(), selected.0, selected.1));
+                        }
+                        if count > 1 {
+                            let mut idx = pick;
+                            egui::ComboBox::from_id_salt("display_pick")
+                                .selected_text(&disp.label)
+                                .width(92.0)
+                                .show_ui(ui, |ui| {
+                                    for (i, d) in self.displays.iter().enumerate() {
+                                        ui.selectable_value(&mut idx, i, &d.label);
+                                    }
+                                });
+                            self.display_pick = idx;
+                        }
+                    });
+                });
+                if let Some((id, w, h)) = switch_to {
+                    let ctx = ui.ctx().clone();
+                    self.switch_display_mode(&id, w, h, &ctx);
+                }
+                hairline(ui);
+            }
             // 快捷键前缀修饰键
             ui.horizontal(|ui| {
                 ui.label(t("快捷键"));

@@ -17,7 +17,7 @@ use shibaflip::monitors::{Monitor, Monitors, SystemMonitors};
 use shibaflip::settings::{Settings, ShortcutMod, Theme};
 use shibaflip::switcher::{Hands, flip};
 use shibaflip::viewer::{Stream, Target};
-use shibaflip::{Event, Notify, Shortcut, autostart, clipboard, code, control, desktop, host, link, log, rdp, relay, tray, tunnel};
+use shibaflip::{Event, Notify, Shortcut, autostart, clipboard, code, control, desktop, display, host, link, log, rdp, relay, tray, tunnel};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -99,6 +99,9 @@ struct App {
     rdp_online: BTreeMap<String, bool>,
     transfer: Option<clipboard::TransferProgress>,
     autostart: bool,
+    /// 本机显示器列表及当前选中的分辨率切换目标。
+    displays: Vec<display::DisplayInfo>,
+    display_pick: usize,
     /// 盒子上各台电脑有没有电。
     power: BTreeMap<String, bool>,
     /// 局域网里的其他电脑。
@@ -192,6 +195,8 @@ impl App {
             rdp_online: BTreeMap::new(),
             transfer: None,
             autostart: autostart::is_enabled(),
+            displays: display::list(),
+            display_pick: 0,
             settings,
             path,
             events,
@@ -633,6 +638,35 @@ impl App {
         }
     }
 
+    fn refresh_displays(&mut self) {
+        self.displays = display::list();
+        if self.display_pick >= self.displays.len() {
+            self.display_pick = 0;
+        }
+    }
+
+    fn switch_display_mode(&mut self, display_id: &str, width: u32, height: u32, ctx: &Context) {
+        match display::set_mode(display_id, width, height) {
+            Ok(mode) => {
+                self.refresh_displays();
+                self.bar.settle();
+                let msg = tf("已切换分辨率：{}", &[&mode.detail()]);
+                self.say(msg.clone());
+                if !self.main_open && self.settings.bar_shown {
+                    self.bar.hint(&msg);
+                }
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
+            Err(err) => {
+                let msg = tf("切换分辨率失败：{}", &[&err]);
+                self.say(msg.clone());
+                if !self.main_open && self.settings.bar_shown {
+                    self.bar.hint(&msg);
+                }
+            }
+        }
+    }
+
     fn show_bar(&mut self, on: bool, ctx: &Context) {
         if on {
             self.reveal_bar(ctx);
@@ -669,6 +703,7 @@ impl App {
                 tray::TrayAction::ShowMain => self.show_main(ctx),
                 tray::TrayAction::ShowBar => self.show_bar(true, ctx),
                 tray::TrayAction::HideBar => self.show_bar(false, ctx),
+                tray::TrayAction::SetResolution(id, w, h) => self.switch_display_mode(&id, w, h, ctx),
                 tray::TrayAction::OpenSetup => self.open_setup(ctx),
                 tray::TrayAction::Quit => {
                     self.close_view();

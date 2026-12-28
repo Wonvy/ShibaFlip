@@ -6,6 +6,7 @@ pub mod code;
 pub mod control;
 pub mod desktop;
 pub mod device;
+pub mod display;
 pub mod geometry;
 pub mod host;
 pub mod keyboard;

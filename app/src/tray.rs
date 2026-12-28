@@ -2,11 +2,12 @@
 #[cfg(not(windows))]
 use crate::Notify;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     ShowMain,
     ShowBar,
     HideBar,
+    SetResolution(String, u32, u32),
     OpenSetup,
     Quit,
 }
@@ -48,6 +49,7 @@ mod win {
     const CMD_HIDE_BAR: usize = 1005;
     const CMD_SETUP: usize = 1003;
     const CMD_QUIT: usize = 1004;
+    const CMD_RES_BASE: usize = 2000;
 
     struct TrayState {
         notify: Notify,
@@ -100,6 +102,41 @@ mod win {
             let _ = AppendMenuW(menu, MF_STRING, CMD_MAIN, PCWSTR(m_main.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_BAR, PCWSTR(m_show_bar.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE_BAR, PCWSTR(m_hide_bar.as_ptr()));
+
+            // 本机显示器分辨率快速切换子菜单（方便录屏一键切 1080p / 原分辨率）
+            let displays = crate::display::list();
+            let mut res_entries: Vec<(String, u32, u32)> = Vec::new();
+            let mut sub_menu: Option<HMENU> = None;
+            if !displays.is_empty()
+                && let Ok(sub) = CreatePopupMenu()
+            {
+                let multi = displays.len() > 1;
+                for (di, disp) in displays.iter().enumerate() {
+                    if multi {
+                        if di > 0 {
+                            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                        }
+                        let hdr = wide(&format!("{} ({})", disp.label, disp.current.label()));
+                        let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, PCWSTR(hdr.as_ptr()));
+                    }
+                    for mode in crate::display::quick_modes(disp) {
+                        let cmd_id = CMD_RES_BASE + res_entries.len();
+                        let active = mode.width == disp.current.width && mode.height == disp.current.height;
+                        let flags = if active { MF_STRING | MF_CHECKED } else { MF_STRING };
+                        let text = wide(&mode.detail());
+                        let _ = AppendMenuW(sub, flags, cmd_id, PCWSTR(text.as_ptr()));
+                        res_entries.push((disp.id.clone(), mode.width, mode.height));
+                    }
+                }
+                if !res_entries.is_empty() {
+                    let m_res = wide(t("显示器分辨率"));
+                    let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(m_res.as_ptr()));
+                    sub_menu = Some(sub);
+                } else {
+                    let _ = DestroyMenu(sub);
+                }
+            }
+
             let _ = AppendMenuW(menu, MF_STRING, CMD_SETUP, PCWSTR(m_setup.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(m_quit.as_ptr()));
@@ -118,13 +155,18 @@ mod win {
             );
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
+            let _ = sub_menu; // DestroyMenu 会递归释放已挂载的子菜单
 
-            let action = match cmd.0 as usize {
+            let id = cmd.0 as usize;
+            let action = match id {
                 CMD_MAIN => Some(TrayAction::ShowMain),
                 CMD_SHOW_BAR => Some(TrayAction::ShowBar),
                 CMD_HIDE_BAR => Some(TrayAction::HideBar),
                 CMD_SETUP => Some(TrayAction::OpenSetup),
                 CMD_QUIT => Some(TrayAction::Quit),
+                _ if id >= CMD_RES_BASE => res_entries
+                    .get(id - CMD_RES_BASE)
+                    .map(|(disp, w, h)| TrayAction::SetResolution(disp.clone(), *w, *h)),
                 _ => None,
             };
             if let Some(action) = action {
