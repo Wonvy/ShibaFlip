@@ -830,7 +830,7 @@ impl App {
             .map(|d| display::quick_modes(d).len().div_ceil(2))
             .unwrap_or(0);
         let res_extra = if mode_rows > 0 { 30.0 + mode_rows as f32 * 26.0 } else { 0.0 };
-        vec2(MENU_WIDTH, 274.0 + res_extra)
+        vec2(MENU_WIDTH, 290.0 + res_extra)
     }
 
     fn menu_window(&mut self, ctx: &Context) {
@@ -904,6 +904,10 @@ impl App {
             self.set_audio(!self.settings.audio);
             return true;
         }
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(t("远程画质")).size(11.0).color(muted()));
+        });
         let mut chosen = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding = vec2(3.0, 5.0);

@@ -102,6 +102,8 @@ struct App {
     /// 本机显示器列表及当前选中的分辨率切换目标。
     displays: Vec<display::DisplayInfo>,
     display_pick: usize,
+    /// 切换分辨率后的 15 秒自动恢复防黑屏保护状态。
+    pending_revert: Option<PendingRevert>,
     /// 盒子上各台电脑有没有电。
     power: BTreeMap<String, bool>,
     /// 局域网里的其他电脑。
@@ -122,6 +124,13 @@ struct App {
     updates: update::Updates,
     guide: Option<guide::Guide>,
     languages: Vec<String>,
+}
+
+struct PendingRevert {
+    display_id: String,
+    previous: display::DisplayMode,
+    applied: display::DisplayMode,
+    deadline: std::time::Instant,
 }
 
 pub fn run() -> eframe::Result {
@@ -197,6 +206,7 @@ impl App {
             autostart: autostart::is_enabled(),
             displays: display::list(),
             display_pick: 0,
+            pending_revert: None,
             settings,
             path,
             events,
@@ -646,15 +656,26 @@ impl App {
     }
 
     fn switch_display_mode(&mut self, display_id: &str, width: u32, height: u32, ctx: &Context) {
+        let previous = self.displays.iter().find(|d| d.id == display_id).map(|d| d.current);
         match display::set_mode(display_id, width, height) {
             Ok(mode) => {
                 self.refresh_displays();
                 self.bar.settle();
                 let msg = tf("已切换分辨率：{}", &[&mode.detail()]);
                 self.say(msg.clone());
-                if !self.main_open && self.settings.bar_shown {
-                    self.bar.hint(&msg);
+                if let Some(prev) = previous
+                    && (prev.width != mode.width || prev.height != mode.height)
+                {
+                    self.pending_revert = Some(PendingRevert {
+                        display_id: display_id.to_string(),
+                        previous: prev,
+                        applied: mode,
+                        deadline: std::time::Instant::now() + Duration::from_secs(15),
+                    });
+                } else {
+                    self.pending_revert = None;
                 }
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::RequestPaintWhileHidden);
                 ctx.request_repaint_of(ViewportId::ROOT);
             }
             Err(err) => {
@@ -664,6 +685,91 @@ impl App {
                     self.bar.hint(&msg);
                 }
             }
+        }
+    }
+
+    fn revert_pending_display(&mut self, ctx: &Context) {
+        let Some(pending) = self.pending_revert.take() else { return };
+        let _ = display::set_mode(&pending.display_id, pending.previous.width, pending.previous.height);
+        self.refresh_displays();
+        self.bar.settle();
+        let msg = tf("已恢复原分辨率：{}", &[&pending.previous.detail()]);
+        self.say(msg.clone());
+        if !self.main_open && self.settings.bar_shown {
+            self.bar.hint(&msg);
+        }
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+
+    fn tick_pending_revert(&mut self, ctx: &Context) {
+        if let Some(pending) = &self.pending_revert {
+            if std::time::Instant::now() >= pending.deadline {
+                self.revert_pending_display(ctx);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+    }
+
+    /// 切换分辨率后的 15 秒安全确认胶囊：不点“保留”则在 15 秒后自动恢复原分辨率，彻底杜绝黑屏。
+    fn revert_window(&mut self, ctx: &Context) {
+        self.tick_pending_revert(ctx);
+        let Some(pending) = self.pending_revert.as_ref() else { return };
+        let secs = pending.deadline.saturating_duration_since(std::time::Instant::now()).as_secs().max(1);
+        let label = tf("已切换为 {}（{}秒后自动恢复）", &[&pending.applied.label(), &secs]);
+        let size = vec2(336.0, 44.0);
+        let area = self.bar_area(ctx);
+        let scale = unit(ctx);
+        let x = area.x + ((area.width as f32 - size.x * scale) / 2.0).max(0.0) as i32;
+        let y = area.y + (44.0 * scale) as i32;
+        let corner = Pos2::new(x as f32, y as f32) / scale;
+        let builder = floating("ShibaFlip-revert").with_inner_size(size).with_position(corner);
+        let mut keep_new = false;
+        let mut revert_now = false;
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("display-revert"), builder, |ui, _| {
+            let ctx = ui.ctx().clone();
+            put_at(&ctx, x, y);
+            egui::Frame::new()
+                .fill(paper())
+                .stroke((1.0, shade(0xD8, 0x3A)))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    ui.horizontal_centered(|ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&label).size(12.0)).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new(t("保留")).size(12.0).color(paper()))
+                                        .fill(ink())
+                                        .corner_radius(6.0)
+                                        .min_size(vec2(48.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                keep_new = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new(t("恢复")).size(12.0).color(ALERT))
+                                        .frame_when_inactive(false)
+                                        .min_size(vec2(44.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                revert_now = true;
+                            }
+                        });
+                    });
+                });
+            ctx.request_repaint_after(Duration::from_millis(250));
+        });
+        if keep_new {
+            self.pending_revert = None;
+            ctx.request_repaint();
+        } else if revert_now {
+            self.revert_pending_display(ctx);
         }
     }
 
@@ -884,12 +990,14 @@ impl eframe::App for App {
             self.handle(event, ctx);
             ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::RequestPaintWhileHidden);
         }
+        self.tick_pending_revert(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         DARK.store(ctx.theme() == egui::Theme::Dark, Ordering::Relaxed);
         self.bar_ui(ui, frame);
+        self.revert_window(&ctx);
         self.view_window(&ctx);
         self.main_window(&ctx);
         self.setup_window(&ctx);
