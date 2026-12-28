@@ -5,7 +5,8 @@ use crate::Notify;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowMain,
-    ToggleBar,
+    ShowBar,
+    HideBar,
     OpenSetup,
     Quit,
 }
@@ -43,7 +44,8 @@ mod win {
 
     const WM_TRAY: u32 = WM_APP + 0x42;
     const CMD_MAIN: usize = 1001;
-    const CMD_BAR: usize = 1002;
+    const CMD_SHOW_BAR: usize = 1002;
+    const CMD_HIDE_BAR: usize = 1005;
     const CMD_SETUP: usize = 1003;
     const CMD_QUIT: usize = 1004;
 
@@ -91,11 +93,13 @@ mod win {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             let m_main = wide(t("主窗口"));
-            let m_bar = wide(t("悬浮条"));
+            let m_show_bar = wide(t("显示悬浮条"));
+            let m_hide_bar = wide(t("隐藏悬浮条"));
             let m_setup = wide(t("设置"));
             let m_quit = wide(t("退出"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_MAIN, PCWSTR(m_main.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_BAR, PCWSTR(m_bar.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_BAR, PCWSTR(m_show_bar.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE_BAR, PCWSTR(m_hide_bar.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, CMD_SETUP, PCWSTR(m_setup.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(m_quit.as_ptr()));
@@ -117,7 +121,8 @@ mod win {
 
             let action = match cmd.0 as usize {
                 CMD_MAIN => Some(TrayAction::ShowMain),
-                CMD_BAR => Some(TrayAction::ToggleBar),
+                CMD_SHOW_BAR => Some(TrayAction::ShowBar),
+                CMD_HIDE_BAR => Some(TrayAction::HideBar),
                 CMD_SETUP => Some(TrayAction::OpenSetup),
                 CMD_QUIT => Some(TrayAction::Quit),
                 _ => None,

@@ -35,6 +35,20 @@ unsafe extern "system" fn collect(_: HMONITOR, _: HDC, rect: *mut RECT, list: LP
     true.into()
 }
 
+unsafe extern "system" fn collect_work(mon: HMONITOR, _: HDC, rect: *mut RECT, list: LPARAM) -> BOOL {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let (primary, area) = if unsafe { GetMonitorInfoW(mon, &mut info) }.as_bool() {
+        let work = area_of(info.rcWork);
+        let fallback = area_of(info.rcMonitor);
+        ((info.dwFlags & 1) != 0, if work.width > 0 && work.height > 0 { work } else { fallback })
+    } else {
+        let a = unsafe { area_of(*rect) };
+        (a.x == 0 && a.y == 0, a)
+    };
+    unsafe { (*(list.0 as *mut Vec<(bool, Area)>)).push((primary, area)) };
+    true.into()
+}
+
 pub fn screens() -> Vec<Area> {
     real_pixels();
     let mut list: Vec<Area> = vec![];
@@ -43,6 +57,17 @@ pub fn screens() -> Vec<Area> {
     }
     list.sort_by_key(|a| (a.x != 0 || a.y != 0, a.x, a.y)); // 主屏幕排第一
     list
+}
+
+/// 各显示器除去任务栏/停靠边栏后的可用工作区，主屏排第一（悬浮条优先放在这里避免被任务栏遮挡）。
+pub fn work_screens() -> Vec<Area> {
+    real_pixels();
+    let mut list: Vec<(bool, Area)> = vec![];
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(collect_work), LPARAM(&raw mut list as isize));
+    }
+    list.sort_by_key(|(primary, a)| (!*primary, a.x, a.y));
+    list.into_iter().map(|(_, a)| a).collect()
 }
 
 pub fn cursor() -> (i32, i32) {

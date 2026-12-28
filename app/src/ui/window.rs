@@ -161,7 +161,8 @@ impl App {
                     if link(ui, t("连接电脑")) {
                         action = Some(MainAction::Guide);
                     }
-                    if link(ui, t("悬浮条")) {
+                    let bar_label = if self.is_bar_lost(&ctx) { t("显示悬浮条") } else { t("悬浮条") };
+                    if link(ui, bar_label) {
                         action = Some(MainAction::ToggleBar);
                     }
                 });
@@ -199,7 +200,7 @@ impl App {
                 MainAction::UnpairAll => self.unpair_all(),
                 MainAction::Setup => self.open_setup(ctx),
                 MainAction::Guide => self.open_guide(ctx),
-                MainAction::ToggleBar => self.show_bar(!self.settings.bar_shown),
+                MainAction::ToggleBar => self.toggle_or_rescue_bar(ctx),
             }
         }
     }

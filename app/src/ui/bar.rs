@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 const BAR: &str = "ShibaFlip-bar";
 const PER_ROW: usize = 12;
 const CELL: egui::Vec2 = vec2(30.0, 26.0);
-/// 开启“自动隐藏”后收起时的极细边条高度。
-const PEEK_HEIGHT: f32 = 6.0;
+/// 开启“自动隐藏”后收起时的极细边条高度（保留足够命中高度，鼠标划过即可秒展开）。
+const PEEK_HEIGHT: f32 = 8.0;
 const PREVIEW: egui::Vec2 = vec2(320.0, 180.0);
 const MENU: egui::Vec2 = vec2(210.0, 274.0);
 const GAP: f32 = 4.0;
@@ -55,6 +55,10 @@ pub struct Bar {
     idle_since: Option<Instant>,
     collapsed: bool,
     expanded_at: Option<Instant>,
+    /// 上一次记录的显示器工作区列表与自检时间，用于分辨率变更/插拔屏/休眠唤醒后自动把越界悬浮条拉回屏幕内。
+    last_screens: Vec<Area>,
+    last_guard: Option<Instant>,
+    last_topmost: Option<Instant>,
     preview_protected: Option<bool>,
     menu_protected: Option<bool>,
 }
@@ -68,6 +72,20 @@ struct Menu {
 impl Bar {
     pub fn settle(&mut self) {
         self.settling = 8;
+    }
+
+    pub fn force_show_state(&mut self) {
+        self.visible = None;
+        self.collapsed = false;
+        self.idle_since = None;
+        self.settling = 8;
+    }
+
+    pub fn mark_hidden(&mut self) {
+        self.visible = Some(false);
+        self.collapsed = false;
+        self.idle_since = None;
+        self.quiet();
     }
 
     /// 主窗口没打开时，也要让人看到为什么没切过去。
@@ -95,14 +113,115 @@ impl App {
         vec2(count.min(PER_ROW) as f32 * CELL.x, h)
     }
 
+    pub fn bar_pixel_size(&self, ctx: &Context) -> (i32, i32) {
+        let scale = unit(ctx);
+        let size = self.bar_size() * scale;
+        (size.x.round().max(30.0) as i32, size.y.round().max(8.0) as i32)
+    }
+
+    /// 获取悬浮条在桌面上的实际物理像素矩形（Windows 直接查 Win32 GetWindowRect，零 DPI 偏差）。
+    fn current_bar_rect(&self, ctx: &Context) -> Option<(i32, i32, i32, i32)> {
+        #[cfg(windows)]
+        if let Some(r) = win_bar_rect() {
+            return Some(r);
+        }
+        let scale = unit(ctx);
+        let r = ctx.input_for(ViewportId::ROOT, |i| i.viewport().outer_rect)?;
+        Some((
+            (r.min.x * scale).round() as i32,
+            (r.min.y * scale).round() as i32,
+            (r.max.x * scale).round() as i32,
+            (r.max.y * scale).round() as i32,
+        ))
+    }
+
+    /// 悬浮条当前是否处于“找不到”的状态（已隐藏、自动收起、最小化、或坐标漂移到了所有活动屏幕之外）。
+    pub fn is_bar_lost(&self, ctx: &Context) -> bool {
+        if !self.settings.bar_shown || self.bar.collapsed {
+            return true;
+        }
+        #[cfg(windows)]
+        if !win_bar_visible() {
+            return true;
+        }
+        let areas = desktop::work_screens();
+        if areas.is_empty() {
+            return false;
+        }
+        if let Some(rect) = self.current_bar_rect(ctx) {
+            return !rect_is_visible_on(rect, &areas);
+        }
+        false
+    }
+
+    /// 计算保证完全落在可见显示器工作区内的安全桌面像素坐标。
+    pub fn safe_bar_pos(&self, ctx: &Context, prefer_cursor_if_lost: bool) -> (i32, i32) {
+        let areas = desktop::work_screens();
+        let size = self.bar_pixel_size(ctx);
+        let place = self.settings.place.unwrap_or([0.5, 0.0, 0.0]);
+        let area = if !areas.is_empty() {
+            let saved = self.settings.bar_at.filter(|&(x, y)| {
+                areas.iter().any(|a| (a.x..a.x + a.width).contains(&x) && (a.y..a.y + a.height).contains(&y))
+            });
+            if let Some((x, y)) = saved {
+                containing(&areas, x, y).unwrap_or(areas[0])
+            } else if prefer_cursor_if_lost
+                && let Some((cx, cy)) = desktop::cursor()
+            {
+                containing(&areas, cx, cy).unwrap_or(areas[0])
+            } else {
+                let (x, y) = self.settings.bar_at.unwrap_or_default();
+                containing(&areas, x, y).unwrap_or(areas[0])
+            }
+        } else {
+            self.bar_area(ctx)
+        };
+        from_ratio(area, size, place[0], place[1])
+    }
+
+    /// 强制把悬浮条显示出来、解除收起、拉回可见屏幕内并置顶（不抢当前窗口焦点）。
+    pub fn reveal_bar(&mut self, ctx: &Context) {
+        let lost = self.is_bar_lost(ctx);
+        self.settings.bar_shown = true;
+        self.bar.force_show_state();
+        let (x, y) = self.safe_bar_pos(ctx, lost);
+        let size = self.bar_size();
+        let scale = unit(ctx);
+        self.settings.bar_at = Some((x, y));
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::InnerSize(size));
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::OuterPosition(pos2(x as f32, y as f32) / scale));
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
+        ctx.request_repaint_of(ViewportId::ROOT);
+        #[cfg(windows)]
+        {
+            let (pw, ph) = self.bar_pixel_size(ctx);
+            win_raise_bar(Some((x, y, pw, ph)));
+        }
+        #[cfg(target_os = "macos")]
+        desktop::mac::raise_bar();
+        log::info("bar", format!("revealed floating bar at ({x}, {y}), size={}x{}", size.x, size.y));
+        self.save();
+    }
+
     fn update_autohide(&mut self, ctx: &Context) {
         if !self.settings.bar_autohide {
-            self.bar.collapsed = false;
+            if self.bar.collapsed {
+                self.bar.collapsed = false;
+                self.bar.settle();
+            }
             self.bar.idle_since = None;
             return;
         }
         let has_files = ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
+        // 收起后直接用系统桌面光标 + 8px 容差检测悬停，防止窗口失焦或快速划过收起边条时收不到 WM_MOUSEMOVE
+        let near_cursor = self.current_bar_rect(ctx).zip(desktop::cursor()).is_some_and(|((l, t, r, b), (cx, cy))| {
+            let pad = if self.bar.collapsed { 8 } else { 2 };
+            cx >= l - pad && cx <= r + pad && cy >= t - pad && cy <= b + pad
+        });
         let engaged = mouse(ctx).is_some()
+            || near_cursor
             || has_files
             || self.bar.held.is_some()
             || self.bar.menu.is_some()
@@ -114,6 +233,7 @@ impl App {
             if self.bar.collapsed {
                 self.bar.collapsed = false;
                 self.bar.expanded_at = Some(Instant::now());
+                self.bar.settle();
                 ctx.request_repaint();
             }
         } else if !self.bar.collapsed {
@@ -121,15 +241,61 @@ impl App {
             let delay = Duration::from_millis(750);
             if since.elapsed() >= delay {
                 self.bar.collapsed = true;
+                self.bar.settle();
                 ctx.request_repaint();
             } else {
                 ctx.request_repaint_after(delay - since.elapsed());
             }
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
+    }
+
+    /// 定期及显示器变更时自检：一旦分辨率变化、拔掉副屏或坐标漂到屏幕外，立刻拉回可见工作区并维持置顶。
+    fn guard_bar_visibility(&mut self, ctx: &Context) {
+        if self.bar.held.is_some() {
+            return;
+        }
+        let display_changed = take_display_changed();
+        let due = display_changed || self.bar.last_guard.is_none_or(|t| t.elapsed() >= Duration::from_millis(1500));
+        if due {
+            self.bar.last_guard = Some(Instant::now());
+            let screens = desktop::work_screens();
+            if !screens.is_empty() {
+                let topology_changed = !self.bar.last_screens.is_empty() && self.bar.last_screens != screens;
+                self.bar.last_screens = screens.clone();
+                let offscreen = self.current_bar_rect(ctx).is_some_and(|r| !rect_is_visible_on(r, &screens));
+                if display_changed || topology_changed || offscreen {
+                    let (x, y) = self.safe_bar_pos(ctx, offscreen);
+                    self.settings.bar_at = Some((x, y));
+                    log::info(
+                        "bar",
+                        format!(
+                            "rescued floating bar to ({x}, {y}) (display_changed={display_changed} topology_changed={topology_changed} offscreen={offscreen})"
+                        ),
+                    );
+                    put_at(ctx, x, y);
+                    #[cfg(windows)]
+                    {
+                        let (pw, ph) = self.bar_pixel_size(ctx);
+                        win_raise_bar(Some((x, y, pw, ph)));
+                    }
+                    self.bar.settle();
+                }
+            }
+        }
+        if self.bar.menu.is_none() && self.bar.last_topmost.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+            self.bar.last_topmost = Some(Instant::now());
+            #[cfg(windows)]
+            win_keep_topmost();
+        }
+        ctx.request_repaint_after(Duration::from_millis(1500));
     }
 
     pub fn bar_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        record_bar_hwnd(frame);
         if self.bar.visible.is_none() {
             ctx.send_viewport_cmd(ViewportCommand::Title(BAR.into()));
             self.bar.settle();
@@ -166,6 +332,7 @@ impl App {
         if ctx.input(|i| (i.viewport_rect().size() - size).abs().max_elem() > 0.6) {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
+        self.guard_bar_visibility(&ctx);
         self.place_bar(&ctx);
         self.draw_bar(ui);
         if !self.bar.collapsed {
@@ -179,15 +346,20 @@ impl App {
         self.menu_window(&ctx);
     }
 
-    /// 留在原来那台显示器上，位置按共用的比例算；拔掉显示器后会回到看得见的地方。
+    /// 留在原来那台显示器上，位置按共用的比例算；拔掉显示器或改分辨率后会回到看得见的地方。
     fn place_bar(&mut self, ctx: &Context) {
         if self.bar.settling == 0 || self.bar.held.is_some() {
             return;
         }
         self.bar.settling -= 1;
-        let (area, size, place) = (self.bar_area(ctx), footprint(ctx), self.settings.place.unwrap_or([0.5, 0.0, 0.0]));
-        let (x, y) = from_ratio(area, size, place[0], place[1]);
+        let (x, y) = self.safe_bar_pos(ctx, false);
+        self.settings.bar_at = Some((x, y));
         put_at(ctx, x, y);
+        #[cfg(windows)]
+        {
+            let (pw, ph) = self.bar_pixel_size(ctx);
+            win_raise_bar(Some((x, y, pw, ph)));
+        }
         ctx.request_repaint_after(Duration::from_millis(30));
     }
 
@@ -204,9 +376,10 @@ impl App {
         if self.bar.collapsed {
             let painter = ui.painter();
             painter.rect_filled(whole, 0.0, paper());
+            painter.rect_stroke(whole.shrink(0.5), 3.0, (1.0, shade(0xD0, 0x3D)), egui::StrokeKind::Inside);
             // 收起态：极简微光把手，鼠标划过立即展开
-            let grip = Rect::from_center_size(whole.center(), vec2((whole.width() * 0.36).clamp(18.0, 44.0), 2.0));
-            painter.rect_filled(grip, 1.0, muted().gamma_multiply(0.75));
+            let grip = Rect::from_center_size(whole.center(), vec2((whole.width() * 0.42).clamp(20.0, 48.0), 2.5));
+            painter.rect_filled(grip, 1.25, ink().gamma_multiply(0.55));
             return;
         }
         if let Some(since) = self.bar.expanded_at {
@@ -509,11 +682,12 @@ impl App {
     }
 
     fn bar_dropped(&mut self, ctx: &Context, x: i32, y: i32) {
-        let size = footprint(ctx);
-        self.settings.bar_at = Some((x, y));
-        let areas = desktop::screens();
+        let size = self.bar_pixel_size(ctx);
+        let areas = desktop::work_screens();
         let area = containing(&areas, x + size.0 / 2, y + size.1 / 2).unwrap_or_else(|| self.bar_area(ctx));
         let (across, down) = to_ratio(area, size, x, y);
+        let (cx, cy) = from_ratio(area, size, across, down);
+        self.settings.bar_at = Some((cx, cy));
         self.settings.move_place(across, down, now());
         self.save();
         if let Some(lan) = &self.lan {
@@ -757,7 +931,7 @@ impl App {
             return true;
         }
         if row(ui, t("隐藏")) {
-            self.show_bar(false);
+            self.show_bar(false, &ctx);
             return true;
         }
         if row(ui, t("退出")) {
@@ -771,6 +945,77 @@ impl App {
 
 #[cfg(windows)]
 static ORIG_BAR_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(windows)]
+static BAR_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static DISPLAY_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn take_display_changed() -> bool {
+    DISPLAY_CHANGED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+#[cfg(windows)]
+fn record_bar_hwnd(frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = frame.window_handle()
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        BAR_HWND.store(handle.hwnd.get() as isize, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+fn win_bar_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    let raw = BAR_HWND.load(std::sync::atomic::Ordering::Acquire);
+    (raw != 0).then_some(windows::Win32::Foundation::HWND(raw as *mut _))
+}
+
+#[cfg(windows)]
+fn win_bar_rect() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let hwnd = win_bar_hwnd()?;
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r).ok()? };
+    Some((r.left, r.top, r.right, r.bottom))
+}
+
+#[cfg(windows)]
+fn win_bar_visible() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    let Some(hwnd) = win_bar_hwnd() else { return true };
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+#[cfg(windows)]
+fn win_raise_bar(pos_size: Option<(i32, i32, i32, i32)>) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+        ShowWindow,
+    };
+    let Some(hwnd) = win_bar_hwnd() else { return };
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        match pos_size {
+            Some((x, y, w, h)) => {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            None => {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win_keep_topmost() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    let Some(hwnd) = win_bar_hwnd() else { return };
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
 
 #[cfg(windows)]
 unsafe extern "system" fn bar_wnd_proc(
@@ -781,7 +1026,8 @@ unsafe extern "system" fn bar_wnd_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCPAINT,
+        CallWindowProcW, DefWindowProcW, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCPAINT,
+        WM_SETTINGCHANGE,
     };
     match msg {
         // winit 在无边框窗口默认开启 MARKER_UNDECORATED_SHADOW，会在 WM_NCCALCSIZE 里强行
@@ -790,6 +1036,9 @@ unsafe extern "system" fn bar_wnd_proc(
         WM_NCCALCSIZE => return LRESULT(0),
         WM_NCPAINT => return LRESULT(0),
         WM_ERASEBKGND => return LRESULT(1),
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
+            DISPLAY_CHANGED.store(true, std::sync::atomic::Ordering::Release);
+        }
         _ => {}
     }
     let orig = ORIG_BAR_PROC.load(std::sync::atomic::Ordering::Acquire);
@@ -819,6 +1068,7 @@ fn keep_out_of_the_way(frame: &eframe::Frame) {
     let Ok(handle) = frame.window_handle() else { return };
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
     let window = HWND(handle.hwnd.get() as *mut _);
+    BAR_HWND.store(window.0 as isize, std::sync::atomic::Ordering::Release);
     unsafe {
         let hook = bar_wnd_proc as *const () as isize;
         let cur_proc = GetWindowLongPtrW(window, GWLP_WNDPROC);
@@ -832,8 +1082,8 @@ fn keep_out_of_the_way(frame: &eframe::Frame) {
         let strip = (WS_CAPTION | WS_BORDER | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0 as isize;
         let want_style = (style & !strip) | (WS_POPUP.0 as isize);
         let ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        let strip_ex = (WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE).0 as isize;
-        let want_ex = (ex & !strip_ex) | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize;
+        let strip_ex = (WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE | WS_EX_APPWINDOW).0 as isize;
+        let want_ex = (ex & !strip_ex) | (WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize;
         if style != want_style || ex != want_ex {
             SetWindowLongPtrW(window, GWL_STYLE, want_style);
             SetWindowLongPtrW(window, GWL_EXSTYLE, want_ex);
@@ -846,15 +1096,27 @@ fn keep_out_of_the_way(frame: &eframe::Frame) {
             let _ = DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, (&raw const none).cast(), size_of::<u32>() as u32);
             let _ = SetWindowPos(
                 window,
-                None,
+                Some(HWND_TOPMOST),
                 0,
                 0,
                 0,
                 0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
     }
+}
+
+/// 判断给定窗口矩形是否至少有一半面积落在任一活动显示器工作区内。
+fn rect_is_visible_on(rect: (i32, i32, i32, i32), areas: &[Area]) -> bool {
+    let (l, t, r, b) = rect;
+    let w = (r - l).max(1);
+    let h = (b - t).max(1);
+    areas.iter().any(|a| {
+        let ox = (r.min(a.x + a.width) - l.max(a.x)).max(0);
+        let oy = (b.min(a.y + a.height) - t.max(a.y)).max(0);
+        ox * 2 >= w && oy * 2 >= h
+    })
 }
 
 /// 在线电脑环形滚轮切换：自动跳过离线节点，首尾循环。
@@ -874,7 +1136,8 @@ fn next_in_ring(ordered: &[String], shown: &str, online: impl Fn(&str) -> bool, 
 
 #[cfg(test)]
 mod tests {
-    use super::next_in_ring;
+    use super::{next_in_ring, rect_is_visible_on};
+    use shibaflip::geometry::Area;
 
     #[test]
     fn wheel_cycles_online_computers_and_skips_offline() {
@@ -885,5 +1148,16 @@ mod tests {
         assert_eq!(next_in_ring(&sides, "A", online, -1).as_deref(), Some("D"));
         assert_eq!(next_in_ring(&sides, "D", online, -1).as_deref(), Some("B"));
         assert_eq!(next_in_ring(&sides, "B", |s| s == "B", 1), None);
+    }
+
+    #[test]
+    fn detects_offscreen_bar_after_resolution_shrink() {
+        let work = [Area::new(0, 0, 1827, 1080)];
+        // 原 2560 宽屏坐标 (1942, 985) 在 1920 屏幕下完全越界，必须被判定不可见并自动拉回
+        assert!(!rect_is_visible_on((1942, 985, 2032, 1011), &work));
+        // 落在任务栏/侧边栏外侧时也判定越界
+        assert!(!rect_is_visible_on((1810, 500, 1900, 526), &work));
+        // 正常落在工作区内判定可见
+        assert!(rect_is_visible_on((900, 12, 990, 38), &work));
     }
 }

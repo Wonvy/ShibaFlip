@@ -633,11 +633,28 @@ impl App {
         }
     }
 
-    fn show_bar(&mut self, on: bool) {
-        self.settings.bar_shown = on;
-        self.main_open |= !on; // 两个都看不见的话，就没有地方可以点了
-        self.bar.settle();
-        self.save();
+    fn show_bar(&mut self, on: bool, ctx: &Context) {
+        if on {
+            self.reveal_bar(ctx);
+            self.say(t("悬浮条已显示"));
+        } else {
+            self.settings.bar_shown = false;
+            self.main_open = true; // 两个都看不见的话，就没有地方可以点了
+            self.bar.mark_hidden();
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Visible(false));
+            ctx.request_repaint_of(ViewportId::ROOT);
+            self.save();
+            self.say(t("悬浮条已隐藏"));
+        }
+    }
+
+    /// 智能切换悬浮条：如果当前隐藏、自动收起或漂到了屏幕外，优先立刻找回并显示在可见屏幕最前；已经在眼前可见时再隐藏。
+    fn toggle_or_rescue_bar(&mut self, ctx: &Context) {
+        if self.is_bar_lost(ctx) {
+            self.show_bar(true, ctx);
+        } else {
+            self.show_bar(false, ctx);
+        }
     }
 
     fn handle(&mut self, event: Event, ctx: &Context) {
@@ -650,7 +667,8 @@ impl App {
             }
             Event::Tray(action) => match action {
                 tray::TrayAction::ShowMain => self.show_main(ctx),
-                tray::TrayAction::ToggleBar => self.show_bar(!self.settings.bar_shown),
+                tray::TrayAction::ShowBar => self.show_bar(true, ctx),
+                tray::TrayAction::HideBar => self.show_bar(false, ctx),
                 tray::TrayAction::OpenSetup => self.open_setup(ctx),
                 tray::TrayAction::Quit => {
                     self.close_view();
@@ -659,10 +677,15 @@ impl App {
             },
             Event::Flip(side) => self.flip(&side, true),
             Event::LanFlip(side) => self.flip(&side, false),
-            Event::Show => self.show_main(ctx),
+            Event::Show => {
+                self.show_main(ctx);
+                if self.settings.bar_shown && self.is_bar_lost(ctx) {
+                    self.reveal_bar(ctx);
+                }
+            }
             Event::Say(text) => self.say(text),
             Event::Note(text) => self.note(text),
-            Event::Shortcut(Shortcut::Number(0)) => self.show_bar(!self.settings.bar_shown),
+            Event::Shortcut(Shortcut::Number(0)) => self.toggle_or_rescue_bar(ctx),
             Event::Shortcut(Shortcut::Number(number)) => {
                 if let Some(side) = self.settings.ordered().get(number as usize - 1) {
                     self.go(side, ctx);
@@ -793,18 +816,18 @@ impl App {
         }
     }
 
-    /// 悬浮条所在的那台显示器，用真实像素表示（Mac 上自动避开顶部菜单栏与刘海区域）。
+    /// 悬浮条所在的那台显示器可用工作区，用真实像素表示（Windows 自动避开任务栏/侧边栏，Mac 自动避开菜单栏与刘海）。
     fn bar_area(&self, ctx: &Context) -> Area {
         let (x, y) = self.settings.bar_at.unwrap_or_default();
-        let area = containing(&desktop::screens(), x, y).unwrap_or_else(|| {
+        let mut areas = desktop::work_screens();
+        if areas.is_empty() {
+            areas = desktop::screens();
+        }
+        containing(&areas, x, y).unwrap_or_else(|| {
             let size = ctx.input_for(ViewportId::ROOT, |i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
             let size = size * unit(ctx);
             Area::new(0, 0, size.x as i32, size.y as i32)
-        });
-        #[cfg(target_os = "macos")]
-        return desktop::mac::safe_bar_area(area);
-        #[cfg(not(target_os = "macos"))]
-        area
+        })
     }
 
     fn peek(&self, side: &str, size: (u32, u32)) -> Result<Stream, &'static str> {
@@ -893,12 +916,6 @@ fn floating(title: &str) -> egui::ViewportBuilder {
 /// 界面的一点等于桌面坐标的几格。Windows 的桌面用真实像素，Mac 的桌面本来就按点算。
 fn unit(ctx: &Context) -> f32 {
     if cfg!(target_os = "macos") { 1.0 } else { ctx.pixels_per_point() }
-}
-
-/// 当前窗口在桌面上占多大。
-fn footprint(ctx: &Context) -> (i32, i32) {
-    let size = ctx.input(|i| i.viewport_rect().size()) * unit(ctx);
-    (size.x.round() as i32, size.y.round() as i32)
 }
 
 /// 鼠标在当前窗口里的位置，不在里面时为 None。Mac 不告诉没有激活的窗口鼠标在哪，所以自己算。

@@ -88,6 +88,18 @@ pub fn screens() -> Vec<Area> {
     vec![]
 }
 
+/// 各台显示器去除任务栏/菜单栏后的可用工作区，主屏幕在最前（悬浮条定位与防越界用）。
+pub fn work_screens() -> Vec<Area> {
+    #[cfg(windows)]
+    return windows::work_screens();
+    #[cfg(target_os = "macos")]
+    return mac::screens().into_iter().map(mac::safe_bar_area).collect();
+    #[cfg(target_os = "linux")]
+    return linux::screens();
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    vec![]
+}
+
 /// 鼠标在整个桌面上的位置。
 pub fn cursor() -> Option<(i32, i32)> {
     #[cfg(windows)]
