@@ -27,6 +27,7 @@ const LARGEST: u64 = 200 << 20;
 pub struct Release {
     pub version: String,
     pub notes: String,
+    pub published_at: Option<String>,
     link: String,
     sha256: String,
     size: u64,
@@ -46,9 +47,15 @@ fn pick(list: &Value, current: &str, file: &str) -> Option<Release> {
         }
         let asset = release["assets"].as_array()?.iter().find(|a| a["name"] == file)?;
         let link = asset["browser_download_url"].as_str().filter(|l| l.starts_with(&format!("{PAGE}/download/")))?;
+        let published_at = release["published_at"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| s.len() >= 10)
+            .map(|s| s.chars().take(10).collect());
         Some(Release {
             version: version.to_string(),
             notes: release["body"].as_str().unwrap_or_default().replace('\r', ""),
+            published_at,
             link: link.to_string(),
             sha256: asset["digest"].as_str()?.strip_prefix("sha256:")?.to_lowercase(),
             size: asset["size"].as_u64().filter(|s| (1..LARGEST).contains(s))?,
@@ -88,9 +95,10 @@ fn download(release: &Release, mut progress: impl FnMut(f32)) -> Result<Vec<u8>,
 }
 
 /// 下载并换掉自己。返回要重新打开的程序。
-pub fn install(release: &Release, progress: impl FnMut(f32)) -> Result<PathBuf, String> {
+pub fn install(release: &Release, mut progress: impl FnMut(f32)) -> Result<PathBuf, String> {
     let target = target()?;
-    let data = download(release, progress)?;
+    let data = download(release, |share| progress((share * 0.95).min(0.95)))?;
+    progress(1.0);
     replace(&target, &data).map_err(|e| tf("不能替换旧文件：{}", &[&e]))?;
     Ok(target)
 }
@@ -191,10 +199,16 @@ pub fn notes(whole: &str, chinese: bool) -> &str {
     }
 }
 
+/// 用系统默认浏览器打开指定 http/https 链接。
+pub fn open_url(url: &str) {
+    let Some(url) = crate::update_ad::valid_http_url(url) else { return };
+    let program = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
+    let _ = std::process::Command::new(program).arg(url).spawn();
+}
+
 /// 用浏览器打开下载页。
 pub fn open_page() {
-    let program = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
-    let _ = std::process::Command::new(program).arg(PAGE).spawn();
+    open_url(PAGE);
 }
 
 #[cfg(test)]
@@ -204,14 +218,16 @@ mod tests {
 
     fn release(tag: &str, link: &str) -> Value {
         let asset = json!({"name": "a.exe", "size": 10, "digest": "sha256:AB", "browser_download_url": link});
-        json!({"tag_name": tag, "draft": false, "body": "说明", "assets": [asset]})
+        json!({"tag_name": tag, "draft": false, "body": "说明", "published_at": "2027-01-02T03:04:05Z", "assets": [asset]})
     }
 
     #[test]
     fn picks_the_newest_that_fits() {
         let good = format!("{PAGE}/download/x/a.exe");
         let list = json!([release("v0.9.0", &good), release("v0.10.0", &good), release("nightly", &good), release("v0.2.0", &good)]);
-        assert_eq!(pick(&list, "0.4.0", "a.exe").unwrap().version, "0.10.0");
+        let picked = pick(&list, "0.4.0", "a.exe").unwrap();
+        assert_eq!(picked.version, "0.10.0");
+        assert_eq!(picked.published_at.as_deref(), Some("2027-01-02"));
         assert_eq!(pick(&list, "0.10.0", "a.exe"), None);
         assert_eq!(pick(&list, "0.4.0", "b.exe"), None);
         assert_eq!(pick(&json!([release("v9.0.0", "https://example.com/a.exe")]), "0.4.0", "a.exe"), None);

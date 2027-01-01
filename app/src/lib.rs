@@ -24,6 +24,7 @@ pub mod switcher;
 pub mod tray;
 pub mod tunnel;
 pub mod update;
+pub mod update_ad;
 pub mod viewer;
 pub mod ws;
 
@@ -68,6 +69,8 @@ pub enum Event {
     Progress(f32),
     /// 更新好了，重新打开这个程序。
     Installed(Result<std::path::PathBuf, String>),
+    /// 更新弹窗 16:9 广告图下载结果。
+    AdBanner(Result<Vec<u8>, String>),
     /// 导入了一种语言。
     Language(Result<String, String>),
     /// 画面有更新，重画即可。

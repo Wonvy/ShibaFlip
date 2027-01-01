@@ -920,6 +920,7 @@ impl App {
             Event::Update(result, asked) => self.update_checked(result, asked),
             Event::Progress(share) => self.updates.progress(share),
             Event::Installed(result) => self.update_installed(result, ctx),
+            Event::AdBanner(result) => self.ad_banner_loaded(result, ctx),
             Event::Language(Ok(name)) => {
                 self.languages = imported_names();
                 self.set_language(name);
@@ -1033,6 +1034,25 @@ fn style(ctx: &Context) {
             }
             style.spacing.button_padding = vec2(12.0, 5.0);
             style.spacing.item_spacing = vec2(8.0, 8.0);
+            // 极简细圆角浮动滚动条（透明轨道 + 低饱和度半透明胶囊滑块 + 柔和边缘渐隐）
+            style.spacing.scroll = egui::style::ScrollStyle {
+                floating: true,
+                bar_width: 6.0,
+                floating_width: 4.0,
+                floating_allocated_width: 0.0,
+                handle_min_length: 28.0,
+                bar_inner_margin: 4.0,
+                bar_outer_margin: 2.0,
+                foreground_color: true,
+                dormant_background_opacity: 0.0,
+                active_background_opacity: 0.0,
+                interact_background_opacity: 0.0,
+                dormant_handle_opacity: 0.16,
+                active_handle_opacity: 0.32,
+                interact_handle_opacity: 0.54,
+                fade: egui::style::ScrollFadeStyle { strength: 0.25, size: 14.0 },
+                ..Default::default()
+            };
             for font in style.text_styles.values_mut() {
                 *font = FontId::proportional(13.0);
             }
