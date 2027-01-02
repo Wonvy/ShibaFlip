@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HMODULE, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, HMODULE, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -331,17 +331,25 @@ const EXTENDED: [u8; 17] =
 pub struct WindowsInjector {
     keys: BTreeSet<u8>,
     buttons: BTreeSet<u8>,
+    blocked: bool,
 }
 
 impl WindowsInjector {
-    fn send(input: INPUT) {
+    fn send(&mut self, input: INPUT, report_uipi: bool) -> bool {
         real_pixels();
-        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            if report_uipi && unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                self.blocked = true;
+            }
+            return false;
+        }
+        true
     }
 
-    fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) {
+    fn mouse(&mut self, dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS, report_uipi: bool) {
         let mi = MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, ..Default::default() };
-        Self::send(INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } });
+        self.send(INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }, report_uipi);
     }
 }
 
@@ -351,7 +359,7 @@ impl Injector for WindowsInjector {
         // SetCursorPos 在多显示器（含负坐标副屏、不同 DPI 缩放）下严格按物理像素定位，
         // 比 SendInput 虚拟桌面 0..65535 归一化更精准；成功后再补一个相对 0 移动事件触发悬停监听
         if unsafe { SetCursorPos(x, y) }.is_ok() {
-            Self::mouse(0, 0, 0, MOUSEEVENTF_MOVE);
+            self.mouse(0, 0, 0, MOUSEEVENTF_MOVE, false);
         } else {
             let metric = |index| unsafe { GetSystemMetrics(index) };
             let whole = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(metric);
@@ -359,7 +367,7 @@ impl Injector for WindowsInjector {
                 ((at - start) as f64 * 65536.0 / length.max(1) as f64 + 0.5).floor() as i32
             };
             let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-            Self::mouse(along(x, whole[0], whole[2]), along(y, whole[1], whole[3]), 0, flags);
+            self.mouse(along(x, whole[0], whole[2]), along(y, whole[1], whole[3]), 0, flags, true);
         }
     }
 
@@ -371,18 +379,23 @@ impl Injector for WindowsInjector {
             4 | 5 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, number as i32 - 3),
             _ => return,
         };
-        let changed = if down { self.buttons.insert(number) } else { self.buttons.remove(&number) };
-        if changed {
-            Self::mouse(0, 0, data, if down { press } else { release });
+        if down {
+            // 若上一次抬起遗漏，先补发抬起再发送新的按下，避免后续点击被永久吞掉
+            if !self.buttons.insert(number) {
+                self.mouse(0, 0, data, release, false);
+            }
+            self.mouse(0, 0, data, press, true);
+        } else if self.buttons.remove(&number) {
+            self.mouse(0, 0, data, release, false);
         }
     }
 
     fn wheel(&mut self, dx: i32, dy: i32) {
         if dy != 0 {
-            Self::mouse(0, 0, dy, MOUSEEVENTF_WHEEL);
+            self.mouse(0, 0, dy, MOUSEEVENTF_WHEEL, true);
         }
         if dx != 0 {
-            Self::mouse(0, 0, dx, MOUSEEVENTF_HWHEEL);
+            self.mouse(0, 0, dx, MOUSEEVENTF_HWHEEL, true);
         }
     }
 
@@ -398,7 +411,7 @@ impl Injector for WindowsInjector {
         }
         let scan = unsafe { MapVirtualKeyW(code as u32, MAPVK_VK_TO_VSC) } as u16;
         let ki = KEYBDINPUT { wVk: VIRTUAL_KEY(code as u16), wScan: scan, dwFlags: flags, ..Default::default() };
-        Self::send(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } });
+        self.send(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }, down);
     }
 
     fn release_all(&mut self) {
@@ -408,6 +421,10 @@ impl Injector for WindowsInjector {
         for number in self.buttons.clone() {
             self.button(number, false);
         }
+    }
+
+    fn take_blocked(&mut self) -> bool {
+        std::mem::replace(&mut self.blocked, false)
     }
 }
 

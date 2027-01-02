@@ -1,4 +1,5 @@
 //! 观看的一方：接收画面，并把键鼠操作送过去。
+use crate::lang::t;
 use crate::link::{self, Inlet, Outlet};
 use crate::picture::{Patch, expand};
 use crate::{Event, Notify, audio, clipboard, log, relay, ws};
@@ -444,6 +445,10 @@ fn run(
             }
             b'J' => {
                 let Ok(message) = serde_json::from_slice::<Value>(&payload) else { return got_traffic };
+                if message["input_blocked"] == true {
+                    notify(Event::Toast(t("对方窗口需要管理员权限或辅助功能授权，当前无法点击").into()));
+                    continue;
+                }
                 let mut inside = shared.lock().unwrap();
                 if message["blocked"] == true {
                     inside.state = State::Blocked;
@@ -619,5 +624,28 @@ mod tests {
         let _host2 = Host::start(&code, desktop, Arc::new(|_| ()), addr).unwrap();
         wait(|| (stream.state() == State::Live).then_some(()));
         wait(|| stream.take());
+    }
+
+    #[test]
+    fn screen_switch_updates_mouse_coordinates_immediately_and_reports_uipi_block() {
+        let setup = Setup::new();
+        let toasts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = toasts.clone();
+        let notify: Notify = Arc::new(move |e| {
+            if let Event::Toast(msg) = e {
+                sink.lock().unwrap().push(msg);
+            }
+        });
+        let address = SocketAddr::from(([127, 0, 0, 1], setup.host.port()));
+        let stream = Stream::start(address, &setup.code, "view", (800, 800), 60.0, notify);
+        wait(|| stream.take());
+        // 切到第二块屏幕 (1600, 0, 800x600) 后立刻移动鼠标，坐标必须映射到第二块屏
+        stream.remote().send(json!({"screen": 1}));
+        stream.remote().send(json!({"m": [0.5, 0.5]}));
+        wait(|| setup.log().iter().any(|a| matches!(a, Action::Move(x, _) if *x >= 1600)).then_some(()));
+        // 模拟对方进入管理员窗口（UIPI 拦截）：点击后观影端必须立刻收到中文 Toast 提示
+        setup.desktop.input_blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+        stream.remote().send(json!({"b": [1, true]}));
+        wait(|| (!toasts.lock().unwrap().is_empty()).then_some(()));
     }
 }

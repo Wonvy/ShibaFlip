@@ -102,6 +102,7 @@
     "保留": "Keep",
     "恢复": "Revert",
     "对方锁屏了，或没有录屏权限": "Locked, or screen recording isn't allowed",
+    "对方窗口需要管理员权限或辅助功能授权，当前无法点击": "Remote window requires admin privileges or Accessibility permission to click",
     "正在连接…": "Connecting…",
     "{}：远程画面已断开": "{}: remote view disconnected",
     "不切换": "Don't switch",

@@ -15,17 +15,23 @@ pub enum Action {
 pub struct FakeDesktop {
     pub colour: Arc<Mutex<[u8; 4]>>,
     pub locked: Arc<AtomicBool>,
+    pub input_blocked: Arc<AtomicBool>,
     pub log: Arc<Mutex<Vec<Action>>>,
 }
 
 impl Default for FakeDesktop {
     fn default() -> Self {
-        Self { colour: Arc::new(Mutex::new([30, 30, 100, 0])), locked: Arc::default(), log: Arc::default() }
+        Self {
+            colour: Arc::new(Mutex::new([30, 30, 100, 0])),
+            locked: Arc::default(),
+            input_blocked: Arc::default(),
+            log: Arc::default(),
+        }
     }
 }
 
 struct Screen(Arc<Mutex<[u8; 4]>>, Arc<AtomicBool>, Option<([u8; 4], Area)>);
-struct Hand(Arc<Mutex<Vec<Action>>>);
+struct Hand(Arc<Mutex<Vec<Action>>>, Arc<AtomicBool>);
 
 impl Grabber for Screen {
     fn grab(&mut self, area: Area, must: bool) -> Result<Option<Image>, String> {
@@ -65,6 +71,9 @@ impl Injector for Hand {
     fn release_all(&mut self) {
         self.note(Action::Release);
     }
+    fn take_blocked(&mut self) -> bool {
+        self.1.load(Ordering::SeqCst)
+    }
 }
 
 impl Desktop for FakeDesktop {
@@ -75,6 +84,6 @@ impl Desktop for FakeDesktop {
         Box::new(Screen(self.colour.clone(), self.locked.clone(), None))
     }
     fn injector(&self) -> Box<dyn Injector> {
-        Box::new(Hand(self.log.clone()))
+        Box::new(Hand(self.log.clone(), self.input_blocked.clone()))
     }
 }

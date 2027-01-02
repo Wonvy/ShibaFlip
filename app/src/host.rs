@@ -50,11 +50,14 @@ impl Session {
             let next = number(screen, 0.0, 15.0)? as usize;
             if next != wanted.screen {
                 log::info("host", format!("switching captured display {} -> {}", wanted.screen, next));
+                // 立即清除旧显示器区域缓存，避免新屏幕首帧尚未抓完时鼠标坐标落回上一块屏幕
+                *self.active_area.lock().unwrap() = None;
             }
             wanted.screen = next;
         }
         wanted.version += 1;
         *self.wanted.lock().unwrap() = wanted;
+        self.ready.notify_all();
         Some(())
     }
 
@@ -305,7 +308,11 @@ impl Shared {
         let (streamer, desktop) = (session.clone(), self.desktop.clone());
         let thread = thread::spawn(move || streamer.stream(&*desktop, operator, want_cursor));
         let mut input = self.desktop.injector();
-        while self.handle(&session, &mut inlet, &mut *input, operator, &audio_enabled, clip.as_ref()).is_some() {}
+        let mut last_blocked_warn: Option<Instant> = None;
+        while self
+            .handle(&session, &mut inlet, &mut *input, operator, &audio_enabled, clip.as_ref(), &mut last_blocked_warn)
+            .is_some()
+        {}
         drop(clip);
         drop(_capturer);
         input.release_all(); // 断线时松开所有按键，免得 Ctrl 之类一直按着
@@ -317,6 +324,7 @@ impl Shared {
         log::info("host", format!("session closed from {peer}"));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle(
         &self,
         session: &Session,
@@ -325,6 +333,7 @@ impl Shared {
         operator: bool,
         audio_enabled: &AtomicBool,
         clip: Option<&clipboard::Sync>,
+        last_blocked_warn: &mut Option<Instant>,
     ) -> Option<()> {
         let (kind, payload) = inlet.receive().ok()?;
         if kind == b'A' {
@@ -345,6 +354,11 @@ impl Shared {
                 session.configure(&message)?;
             } else if operator && message.get("audio").is_none() {
                 session.operate(&message, input, &*self.desktop)?;
+                if input.take_blocked() && last_blocked_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                    *last_blocked_warn = Some(Instant::now());
+                    log::warn("host", "input injection blocked by OS privilege isolation (UIPI / accessibility)");
+                    session.outlet.send(b'J', br#"{"input_blocked":true}"#);
+                }
             }
         }
         Some(())

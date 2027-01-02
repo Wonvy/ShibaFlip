@@ -117,6 +117,10 @@ pub struct View {
     drawn: u8,
     /// 搬移到本机另一块显示器时的多帧过渡阶段（复用同一 GL 上下文，避免重建 viewport 导致闪退）。
     relocating: u8,
+    /// 窗口刚打开、切全屏或跨屏搬移完成后主动拉取焦点的剩余重试次数。
+    need_focus: u8,
+    /// 当前本机转发给远程端且尚未抬起的鼠标按键位掩码（位 1..=5），避免经过浮层或失焦后远端按键卡死。
+    pressed_buttons: u8,
     since: Instant,
     /// 切屏或文件同步时的短暂提示文字。
     notice: Option<(String, Instant)>,
@@ -135,18 +139,27 @@ impl View {
         self.stream.drop_files(paths, drop_at);
     }
 
-    fn mouse(&self, ctx: &Context, place: Rect) {
+    /// 转发鼠标事件。返回是否需要立即为远程窗口拉取焦点（例如未聚焦时点击画面直通激活）。
+    fn mouse(&mut self, ctx: &Context, place: Rect, focused: bool, over_overlay: bool, file_hover: bool, live: bool) -> bool {
         let remote = self.stream.remote();
         let ratio = |p: Pos2| {
             let at = (p - place.min) / place.size();
             [at.x.clamp(0.0, 1.0), at.y.clamp(0.0, 1.0)]
         };
+        // 全屏远程时即使 Windows 未自动交出前台焦点，也允许直接移动/滚轮/点击；
+        // 窗口模式下未聚焦时点击画面也会立刻直通点击并请求聚焦，不再吞掉第一次点击。
+        let allow_hover = !over_overlay && !file_hover && (focused || (self.full && live));
+        let allow_click = !over_overlay && !file_hover;
         let mut moved = None; // 鼠标再快，每次重画也只发最后的位置
+        let mut want_focus = false;
         for event in ctx.input(|i| i.events.clone()) {
             match event {
-                Input::PointerMoved(at) => moved = Some(ratio(at)),
+                Input::PointerMoved(at) => {
+                    if allow_hover || (self.pressed_buttons != 0 && !file_hover) {
+                        moved = Some(ratio(at));
+                    }
+                }
                 Input::PointerButton { pos, button, pressed, .. } => {
-                    moved = None;
                     let number = match button {
                         PointerButton::Primary => 1,
                         PointerButton::Middle => 2,
@@ -154,11 +167,28 @@ impl View {
                         PointerButton::Extra1 => 4,
                         PointerButton::Extra2 => 5,
                     };
-                    remote.send(json!({"m": ratio(pos), "b": [number, pressed]}));
+                    let bit = 1u8 << number;
+                    if pressed {
+                        if allow_click && (focused || place.contains(pos)) {
+                            moved = None;
+                            self.pressed_buttons |= bit;
+                            remote.send(json!({"m": ratio(pos), "b": [number, true]}));
+                            if !focused {
+                                want_focus = true;
+                            }
+                        }
+                    } else if (self.pressed_buttons & bit) != 0 || allow_hover {
+                        // 即使拖动时划过顶部悬停条或失焦，也必须把按键抬起发给对方，防止左键永久卡死
+                        moved = None;
+                        self.pressed_buttons &= !bit;
+                        remote.send(json!({"m": ratio(pos), "b": [number, false]}));
+                    }
                 }
                 Input::MouseWheel { unit, delta, .. } => {
-                    let step = if unit == egui::MouseWheelUnit::Line { 120.0 } else { 2.4 };
-                    remote.send(json!({"w": [(-delta.x * step).round(), (delta.y * step).round()]}));
+                    if allow_hover {
+                        let step = if unit == egui::MouseWheelUnit::Line { 120.0 } else { 2.4 };
+                        remote.send(json!({"w": [(-delta.x * step).round(), (delta.y * step).round()]}));
+                    }
                 }
                 _ => {}
             }
@@ -166,6 +196,16 @@ impl View {
         if let Some(at) = moved {
             remote.send(json!({"m": at}));
         }
+        // 兜底：若本机已没有任何鼠标键按下，但仍有未配对抬起的远端按键，立刻全部释放
+        if self.pressed_buttons != 0 && !ctx.input(|i| i.pointer.any_down()) {
+            for number in 1..=5u8 {
+                if (self.pressed_buttons & (1u8 << number)) != 0 {
+                    remote.send(json!({"b": [number, false]}));
+                }
+            }
+            self.pressed_buttons = 0;
+        }
+        want_focus
     }
 }
 
@@ -212,6 +252,8 @@ impl App {
             protected,
             drawn,
             relocating: 0,
+            need_focus: 4,
+            pressed_buttons: 0,
             since: Instant::now(),
             notice: None,
         });
@@ -235,6 +277,7 @@ impl App {
         if count > 1 {
             let next = (screen + 1) % count;
             view.stream.remote().send(json!({"screen": next}));
+            view.need_focus = view.need_focus.max(2);
             view.notice = Some((tf("屏幕 {} / {}", &[&(next + 1), &count]), Instant::now() + Duration::from_secs(2)));
             log::info("ui", format!("switched remote display of {} to {}/{}", view.side, next + 1, count));
             ctx.request_repaint();
@@ -246,6 +289,7 @@ impl App {
             let next_idx = (current + 1) % local.len();
             view.area = local[next_idx];
             view.relocating = 1;
+            view.need_focus = 4;
             view.resized = None;
             view.notice = Some((tf("已移到屏幕 {} / {}", &[&(next_idx + 1), &local.len()]), Instant::now() + Duration::from_secs(2)));
             log::info(
@@ -266,6 +310,7 @@ impl App {
     pub fn set_full(&mut self, full: bool) {
         if let Some(view) = &mut self.view {
             view.full = full;
+            view.need_focus = view.need_focus.max(3);
             self.settings.set_windowed(&view.side, !full);
         } else {
             self.settings.full = full;
@@ -324,6 +369,7 @@ impl App {
             .with_title(self.settings.name(&view.side))
             .with_icon(ICON.clone())
             .with_transparent(false)
+            .with_active(true)
             .with_inner_size(vec2(win_w, win_h))
             .with_position(pos2(pos_x, pos_y));
         if view.drawn >= 2 && view.relocating == 0 {
@@ -375,6 +421,7 @@ impl App {
                         }
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
                         view.relocating = 0;
+                        view.need_focus = 4;
                     }
                 }
                 ctx.request_repaint();
@@ -493,10 +540,11 @@ impl App {
                     }
                 }
             }
-            // 顶部极简悬停控制条：鼠标靠近远程窗口顶部边缘时柔和淡出（全屏/窗口、声音、切屏、断开）
+            // 顶部极简悬停控制条：鼠标靠近远程窗口顶部边缘时柔和淡出（按住拖拽窗口时不弹出，防止吞掉拖拽释放）
             let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
             let near_top = stream_state == State::Live
                 && !file_hover
+                && view.pressed_buttons == 0
                 && pointer_pos.is_some_and(|p| {
                     p.y <= window.min.y + 52.0 && (p.x - window.center().x).abs() <= 210.0
                 });
@@ -635,16 +683,31 @@ impl App {
             }
             let (focused, closing) = ctx.input(|i| (i.viewport().focused == Some(true), i.viewport().close_requested()));
             keep &= !closing;
-            if let (Some(place), true) = (place, focused && !over_overlay && !file_hover) {
-                if stream_state == State::Live {
+            // 窗口真正建好并完成全屏/跨屏搬移后主动拉取焦点（修复 open_view 在窗口未创建前发 Focus 被丢弃的问题）
+            if view.drawn >= 2 && view.relocating == 0 && view.need_focus > 0 {
+                if focused {
+                    view.need_focus = 0;
+                } else {
+                    view.need_focus -= 1;
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                }
+            }
+            if let Some(place) = place {
+                let live = stream_state == State::Live;
+                if live && !over_overlay && !file_hover && (focused || view.full) {
                     ctx.set_cursor_icon(cursor_icon(view.stream.cursor_shape()));
                 }
-                view.mouse(&ctx, place);
+                if view.mouse(&ctx, place, focused, over_overlay, file_hover, live) {
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    view.need_focus = view.need_focus.max(2);
+                }
             }
             if focused != view.captured {
                 view.captured = focused;
                 self.capture(focused.then_some(&view));
                 if !focused {
+                    view.pressed_buttons = 0;
                     view.stream.remote().send(json!({"release": true}));
                 }
             }

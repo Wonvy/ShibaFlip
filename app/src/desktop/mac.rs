@@ -427,10 +427,12 @@ impl Injector for MacInjector {
 
     fn button(&mut self, number: u8, down: bool) {
         let Some((press, release, _, button)) = button_of(number) else { return };
-        if down == self.buttons.contains(&number) {
-            return;
-        }
         if down {
+            // 若上一次抬起遗漏，先补发抬起再发送新的按下，避免后续点击被永久吞掉
+            if self.buttons.contains(&number) {
+                self.buttons.retain(|b| *b != number);
+                self.mouse(release, button, 1);
+            }
             let near = self.last.is_some_and(|(last, time, at)| {
                 last == number
                     && time.elapsed() < Duration::from_millis(500)
@@ -440,10 +442,11 @@ impl Injector for MacInjector {
             self.clicks = if near { self.clicks + 1 } else { 1 };
             self.last = Some((number, Instant::now(), self.at));
             self.buttons.push(number);
-        } else {
+            self.mouse(press, button, self.clicks);
+        } else if self.buttons.contains(&number) {
             self.buttons.retain(|b| *b != number);
+            self.mouse(release, button, self.clicks);
         }
-        self.mouse(if down { press } else { release }, button, self.clicks);
     }
 
     fn wheel(&mut self, dx: i32, dy: i32) {
@@ -466,6 +469,10 @@ impl Injector for MacInjector {
         for number in self.buttons.clone() {
             self.button(number, false);
         }
+    }
+
+    fn take_blocked(&mut self) -> bool {
+        !CGPreflightPostEventAccess()
     }
 }
 

@@ -48,6 +48,10 @@ pub trait Injector: Send {
     fn wheel(&mut self, dx: i32, dy: i32);
     fn key(&mut self, code: u8, down: bool);
     fn release_all(&mut self);
+    /// 最近一次键鼠注入是否被系统权限策略拦截（Windows UIPI 管理员窗口 / macOS 辅助功能未授权）。
+    fn take_blocked(&mut self) -> bool {
+        false
+    }
 }
 
 /// 这台电脑能不能被远程；还不支持的系统返回 None。
